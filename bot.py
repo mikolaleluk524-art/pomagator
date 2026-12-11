@@ -10,14 +10,16 @@ import datetime as dt
 import json
 import logging
 import os
+import secrets
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
     LabeledPrice, MenuButtonWebApp, Message, PreCheckoutQuery, WebAppInfo,
@@ -66,6 +68,9 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 history: dict[int, list[dict]] = {}
 http: aiohttp.ClientSession | None = None
+LOGINS: dict[str, tuple[int, float]] = {}   # nonce -> (user_id, час)
+BOT_USERNAME = ""
+ICON: bytes | None = None
 
 
 # ================= База =================
@@ -77,7 +82,22 @@ def db_init():
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, name TEXT,"
                   " credits INTEGER, last_daily TEXT, msgs INTEGER DEFAULT 0, created TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)")
         c.commit()
+
+
+def new_session(uid: int) -> str:
+    tok = secrets.token_urlsafe(32)
+    with db() as c:
+        c.execute("INSERT INTO sessions VALUES (?,?,?)", (tok, uid, dt.datetime.now().isoformat()))
+        c.commit()
+    return tok
+
+
+def session_user(tok: str) -> int | None:
+    with db() as c:
+        row = c.execute("SELECT user_id FROM sessions WHERE token=?", (tok,)).fetchone()
+    return row[0] if row else None
 
 
 def get_credits(uid: int, name: str = "") -> int:
@@ -237,8 +257,12 @@ async def need_more(msg: Message, kind: str):
 
 
 @dp.message(CommandStart())
-async def start(msg: Message):
+async def start(msg: Message, command: CommandObject | None = None):
     get_credits(msg.from_user.id, msg.from_user.full_name)
+    arg = (command.args or "") if command else ""
+    if arg.startswith("login_"):
+        LOGINS[arg[6:]] = (msg.from_user.id, time.time())
+        return await msg.answer(f"✅ Вхід у застосунок {BOT_NAME} підтверджено!\nПовертайся в застосунок — усе вже готово.")
     await msg.answer(
         f"Привіт! Я {BOT_NAME} 🛠\n\n"
         "💬 Пиши будь-яке питання — відповім.\n"
@@ -364,11 +388,17 @@ async def chat(msg: Message):
 
 
 # ================= API для міні-застосунку =================
-from webapp import INDEX
+from webapp import ICON_SVG, INDEX, MANIFEST, SW
 
 
 async def auth(request) -> tuple[dict, int, str]:
     body = await request.json()
+    tok = body.get("token")
+    if tok:
+        uid = session_user(tok)
+        if not uid:
+            raise web.HTTPUnauthorized(text="bad token")
+        return body, uid, ""
     try:
         data = safe_parse_webapp_init_data(BOT_TOKEN, body.get("initData", ""))
     except Exception:
@@ -448,6 +478,48 @@ async def h_invoice(request):
     return jres(link=link)
 
 
+async def h_login_start(request):
+    nonce = secrets.token_urlsafe(12)
+    return jres(nonce=nonce, link=f"https://t.me/{BOT_USERNAME}?start=login_{nonce}")
+
+
+async def h_login_check(request):
+    body = await request.json()
+    hit = LOGINS.get(body.get("nonce", ""))
+    if not hit or time.time() - hit[1] > 600:
+        return jres(wait=True)
+    LOGINS.pop(body["nonce"], None)
+    return jres(token=new_session(hit[0]))
+
+
+async def h_manifest(request):
+    return web.Response(text=MANIFEST, content_type="application/manifest+json")
+
+
+async def h_sw(request):
+    return web.Response(text=SW, content_type="application/javascript")
+
+
+async def h_icon(request):
+    if ICON:
+        return web.Response(body=ICON, content_type="image/jpeg",
+                            headers={"Cache-Control": "public, max-age=86400"})
+    return web.Response(text=ICON_SVG, content_type="image/svg+xml")
+
+
+async def load_bot_info():
+    global BOT_USERNAME, ICON
+    me = await bot.get_me()
+    BOT_USERNAME = me.username
+    try:
+        photos = await bot.get_user_profile_photos(me.id, limit=1)
+        if photos.total_count:
+            f = await bot.get_file(photos.photos[0][-1].file_id)
+            ICON = (await bot.download_file(f.file_path)).read()
+    except Exception:
+        logging.exception("icon")
+
+
 async def start_web():
     app = web.Application(client_max_size=2 * 1024 * 1024)
     app.add_routes([
@@ -457,6 +529,11 @@ async def start_web():
         web.post("/api/council", h_council),
         web.post("/api/image", h_image),
         web.post("/api/invoice", h_invoice),
+        web.post("/api/login_start", h_login_start),
+        web.post("/api/login_check", h_login_check),
+        web.get("/manifest.webmanifest", h_manifest),
+        web.get("/sw.js", h_sw),
+        web.get("/icon.png", h_icon),
     ])
     runner = web.AppRunner(app)
     await runner.setup()
@@ -490,6 +567,7 @@ async def main():
     global http
     db_init()
     http = aiohttp.ClientSession()
+    await load_bot_info()
     await start_web()
     await setup_profile()
     logging.info("Bot started: %s | DB %s | council: %s", BOT_NAME, DB_PATH,
