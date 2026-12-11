@@ -1,9 +1,6 @@
 """
-Особистий ШІ-асистент у Telegram.
-Безкоштовний: працює на Google Gemini (ключ без картки — aistudio.google.com).
-Чат + картинки. Назва й характер — ваші (нижче BOT_NAME / PERSONA).
-
-Залежності (requirements.txt): aiogram>=3.5, google-genai>=0.3
+Помагатор — особистий ШІ-асистент у Telegram.
+Працює на Google Gemini. Чат + картинки.
 """
 
 import asyncio
@@ -12,26 +9,22 @@ import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, BufferedInputFile
+from aiogram.types import Message, BufferedInputFile, BotCommand
 from google import genai
 from google.genai import types
 
-# ================== НАЛАШТУВАННЯ ==================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВТЕ_НОВИЙ_ТОКЕН_ВІД_BOTFATHER")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "ВСТАВТЕ_БЕЗКОШТОВНИЙ_КЛЮЧ_GEMINI")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-# ---- Ваш бренд: міняйте під себе ----
 BOT_NAME = os.getenv("BOT_NAME", "Помагатор")
 PERSONA = os.getenv("PERSONA",
     f"Тебе звати {BOT_NAME} — особистий розумний асистент. "
     "Ти дружній, кмітливий і допомагаєш з будь-яким питанням. "
     "Відповідай мовою користувача, стисло й по суті.")
-# -------------------------------------
 
-TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-2.0-flash")
-IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.0-flash-preview-image-generation")
+TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.8-flash")
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-3.1-flash-image")
 MAX_HISTORY = 16
-# ==================================================
 
 logging.basicConfig(level=logging.INFO)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -39,18 +32,21 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 history: dict[int, list[dict]] = {}
 
+
 @dp.message(CommandStart())
 async def start(msg: Message):
     await msg.answer(
-        f"Привіт! Я {BOT_NAME} 🤖\n\n"
+        f"Привіт! Я {BOT_NAME} 🛠\n\n"
         "💬 Просто напиши мені — відповім на будь-що.\n"
         "🖼 /image опис — намалюю картинку.\n\n"
         "Запитуй що завгодно!"
     )
 
+
 @dp.message(Command("help"))
 async def help_(msg: Message):
     await msg.answer(f"Я {BOT_NAME}. Пиши текст — відповім. /image опис — намалюю картинку.")
+
 
 @dp.message(Command("image"))
 async def image(msg: Message):
@@ -77,6 +73,7 @@ async def image(msg: Message):
         logging.exception("image")
         await msg.answer(f"Помилка генерації картинки: {e}")
 
+
 @dp.message(F.text)
 async def chat(msg: Message):
     uid = msg.from_user.id
@@ -101,9 +98,29 @@ async def chat(msg: Message):
     for i in range(0, len(answer), 4000):
         await msg.answer(answer[i:i + 4000])
 
+
+async def setup_profile():
+    try:
+        await bot.set_my_name(BOT_NAME)
+        await bot.set_my_short_description(f"{BOT_NAME} — твій особистий помічник на всі випадки.")
+        await bot.set_my_description(
+            f"Привіт! Я {BOT_NAME} 🛠\n"
+            "Відповім на будь-яке питання, підкажу, поясню й намалюю картинку.\n"
+            "Натисни «Почати» і пиши!")
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Почати"),
+            BotCommand(command="image", description="Намалювати картинку"),
+            BotCommand(command="help", description="Допомога"),
+        ])
+    except Exception:
+        logging.exception("profile setup")
+
+
 async def main():
     logging.info("Bot started: %s", BOT_NAME)
+    await setup_profile()
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
