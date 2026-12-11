@@ -1,15 +1,15 @@
 """
-Помагатор — особистий ШІ у Telegram + власний міні-застосунок.
-Чат, «Рада ШІ» (кілька моделей сперечаються й дають спільну відповідь),
-картинки, тарифи за Telegram Stars.
+Помагатор — особистий ШІ у Telegram + власний застосунок.
+Чат, Рада ШІ, картинки, текст, переклад, фото/документи, голос, статті,
+готові помічники, реферали, тарифи за Telegram Stars.
 """
 
 import asyncio
 import base64
 import datetime as dt
-import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -53,13 +53,47 @@ PERSONA = env("PERSONA",
     "Відповідай мовою користувача, стисло й по суті.")
 
 # ---------- Тарифи ----------
-COSTS = {"chat": 1, "image": 3, "council": 4}
-FREE_START = 15       # подарунок новому користувачу
-DAILY_FREE = 5        # щодня баланс доповнюється до цього числа
+COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
+         "article": 2, "image": 3, "council": 4}
+FREE_START = 15
+DAILY_FREE = 5
+REF_BONUS = 30
 PACKS = {
     "p100":  {"title": "100 кредитів",  "credits": 100,  "stars": 50},
     "p300":  {"title": "300 кредитів",  "credits": 300,  "stars": 125},
     "p1000": {"title": "1000 кредитів", "credits": 1000, "stars": 350},
+}
+
+# ---------- Готові помічники (ролі) ----------
+ROLES = {
+    "lawyer": "Ти — досвідчений юрист-консультант. Пояснюй простими словами, посилайся на загальні норми, "
+              "але нагадуй, що це не заміна консультації живого адвоката.",
+    "doctor": "Ти — медичний консультант. Даєш лише загальну інформацію про здоров'я, НЕ ставиш діагнозів і "
+              "НЕ призначаєш лікування; за тривожних симптомів радиш звернутися до лікаря.",
+    "cook":   "Ти — шеф-кухар. Пропонуй рецепти з наявних продуктів, із кроками, часом і порціями.",
+    "tutor":  "Ти — терплячий репетитор. Пояснюй покроково, наводь приклади, перевіряй розуміння.",
+    "biz":    "Ти — бізнес-ментор. Генеруй ідеї, прораховуй плюси й мінуси, давай конкретні наступні кроки.",
+}
+
+# ---------- Шаблони тексту ----------
+TEXT_MODES = {
+    "post":    "Напиши привабливий пост для соцмереж на цю тему:",
+    "letter":  "Напиши ввічливий офіційний лист на цю тему:",
+    "congrats":"Напиши тепле оригінальне привітання:",
+    "resume":  "Склади професійне резюме за цими даними:",
+    "rewrite": "Перепиши цей текст краще, зберігши зміст:",
+    "shorten": "Стисло перекажи цей текст, лишивши головне:",
+    "fix":     "Виправ граматичні та стилістичні помилки в тексті, поверни тільки виправлений варіант:",
+}
+
+# ---------- Стилі картинок ----------
+IMAGE_STYLES = {
+    "": "",
+    "photo":  ", реалістичне фото, висока деталізація, природне світло",
+    "anime":  ", у стилі аніме, яскраві кольори",
+    "art":    ", цифровий арт, художня ілюстрація",
+    "3d":     ", 3D-рендер, об'ємно, м'яке освітлення",
+    "logo":   ", мінімалістичний логотип, плаский дизайн, на простому фоні",
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -68,7 +102,7 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 history: dict[int, list[dict]] = {}
 http: aiohttp.ClientSession | None = None
-LOGINS: dict[str, tuple[int, float]] = {}   # nonce -> (user_id, час)
+LOGINS: dict[str, tuple[int, float]] = {}
 BOT_USERNAME = ""
 ICON: bytes | None = None
 
@@ -81,8 +115,13 @@ def db():
 def db_init():
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, name TEXT,"
-                  " credits INTEGER, last_daily TEXT, msgs INTEGER DEFAULT 0, created TEXT)")
+                  " credits INTEGER, last_daily TEXT, msgs INTEGER DEFAULT 0, created TEXT,"
+                  " referred_by INTEGER DEFAULT 0)")
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)")
+        try:
+            c.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0")
+        except Exception:
+            pass
         c.commit()
 
 
@@ -100,12 +139,18 @@ def session_user(tok: str) -> int | None:
     return row[0] if row else None
 
 
+def is_new_user(uid: int) -> bool:
+    with db() as c:
+        return c.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone() is None
+
+
 def get_credits(uid: int, name: str = "") -> int:
     today = dt.date.today().isoformat()
     with db() as c:
         row = c.execute("SELECT credits, last_daily FROM users WHERE user_id=?", (uid,)).fetchone()
         if row is None:
-            c.execute("INSERT INTO users VALUES (?,?,?,?,0,?)", (uid, name, FREE_START, today, today))
+            c.execute("INSERT INTO users(user_id,name,credits,last_daily,msgs,created) VALUES (?,?,?,?,0,?)",
+                      (uid, name, FREE_START, today, today))
             c.commit()
             return FREE_START
         credits, last = row
@@ -143,12 +188,41 @@ def balance_text(uid: int) -> str:
     return "♾ безліміт" if uid == OWNER_ID else f"{get_credits(uid)} кредитів"
 
 
+def apply_referral(uid: int, ref: int) -> int | None:
+    if ref <= 0 or ref == uid:
+        return None
+    with db() as c:
+        row = c.execute("SELECT referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
+        if row and row[0]:
+            return None
+        if not c.execute("SELECT 1 FROM users WHERE user_id=?", (ref,)).fetchone():
+            return None
+    add_credits(uid, REF_BONUS)
+    add_credits(ref, REF_BONUS)
+    with db() as c:
+        c.execute("UPDATE users SET referred_by=? WHERE user_id=?", (ref, uid))
+        c.commit()
+    return ref
+
+
 # ================= Моделі ШІ =================
 async def ask_gemini(messages: list[dict], system: str) -> str:
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
                  "parts": [{"text": m["content"]}]} for m in messages]
     r = await gclient.aio.models.generate_content(
         model=TEXT_MODEL, contents=contents,
+        config=types.GenerateContentConfig(system_instruction=system))
+    return r.text or ""
+
+
+async def gemini_one(prompt: str, system: str = PERSONA) -> str:
+    return await ask_gemini([{"role": "user", "content": prompt}], system)
+
+
+async def gemini_media(data: bytes, mime: str, prompt: str, system: str = PERSONA) -> str:
+    part = types.Part.from_bytes(data=data, mime_type=mime)
+    r = await gclient.aio.models.generate_content(
+        model=TEXT_MODEL, contents=[part, prompt],
         config=types.GenerateContentConfig(system_instruction=system))
     return r.text or ""
 
@@ -237,6 +311,20 @@ async def make_image(prompt: str) -> bytes | None:
     return None
 
 
+async def fetch_article(url: str) -> str:
+    if not re.match(r"^https?://", url):
+        raise RuntimeError("Потрібне посилання, що починається з http")
+    async with http.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=aiohttp.ClientTimeout(total=30)) as r:
+        html = await r.text(errors="ignore")
+    html = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) < 200:
+        raise RuntimeError("Не вдалося прочитати сторінку")
+    return text[:12000]
+
+
 # ================= Бот =================
 def app_button() -> InlineKeyboardMarkup | None:
     if not PUBLIC_URL:
@@ -256,20 +344,39 @@ async def need_more(msg: Message, kind: str):
                      reply_markup=buy_keyboard())
 
 
+async def reply_long(msg: Message, text: str):
+    for i in range(0, len(text), 4000):
+        await msg.answer(text[i:i + 4000])
+
+
 @dp.message(CommandStart())
 async def start(msg: Message, command: CommandObject | None = None):
-    get_credits(msg.from_user.id, msg.from_user.full_name)
+    uid = msg.from_user.id
     arg = (command.args or "") if command else ""
     if arg.startswith("login_"):
-        LOGINS[arg[6:]] = (msg.from_user.id, time.time())
-        return await msg.answer(f"✅ Вхід у застосунок {BOT_NAME} підтверджено!\nПовертайся в застосунок — усе вже готово.")
+        get_credits(uid, msg.from_user.full_name)
+        LOGINS[arg[6:]] = (uid, time.time())
+        return await msg.answer(f"✅ Вхід у застосунок {BOT_NAME} підтверджено!\nПовертайся — усе готово.")
+    bonus = ""
+    if arg.startswith("ref_") and is_new_user(uid):
+        get_credits(uid, msg.from_user.full_name)
+        try:
+            if apply_referral(uid, int(arg[4:])):
+                bonus = f"\n\n🎁 Бонус за запрошення: +{REF_BONUS} кредитів вам і другу!"
+        except Exception:
+            pass
+    else:
+        get_credits(uid, msg.from_user.full_name)
     await msg.answer(
         f"Привіт! Я {BOT_NAME} 🛠\n\n"
         "💬 Пиши будь-яке питання — відповім.\n"
-        "🧠 /council питання — рада ШІ: кілька моделей сперечаються й дають спільну відповідь.\n"
+        "🧠 /council питання — рада ШІ.\n"
         "🎨 /image опис — намалюю картинку.\n"
-        "💎 /buy — тарифи, /balance — баланс.\n\n"
-        f"Баланс: {balance_text(msg.from_user.id)}. Щодня — {DAILY_FREE} безкоштовних кредитів.",
+        "🌐 /tr текст — переклад.\n"
+        "🔗 /read посилання — перекажу статтю.\n"
+        "📷 Надішли фото, документ чи голосове — опрацюю.\n"
+        "💎 /buy — тарифи, /invite — запросити друга.\n\n"
+        f"Баланс: {balance_text(uid)}. Щодня — {DAILY_FREE} безкоштовних кредитів." + bonus,
         reply_markup=app_button())
 
 
@@ -285,14 +392,19 @@ async def myid(msg: Message):
 
 @dp.message(Command("balance"))
 async def balance(msg: Message):
-    await msg.answer(f"Баланс: {balance_text(msg.from_user.id)}\n"
-                     f"Ціни: чат — {COSTS['chat']}, картинка — {COSTS['image']}, рада ШІ — {COSTS['council']}.",
-                     reply_markup=buy_keyboard())
+    await msg.answer(f"Баланс: {balance_text(msg.from_user.id)}", reply_markup=buy_keyboard())
 
 
 @dp.message(Command("buy"))
 async def buy(msg: Message):
     await msg.answer("Оберіть пакет:", reply_markup=buy_keyboard())
+
+
+@dp.message(Command("invite"))
+async def invite(msg: Message):
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{msg.from_user.id}"
+    await msg.answer(f"Запрошуй друзів і отримуй по {REF_BONUS} кредитів за кожного 🎁\n\n"
+                     f"Твоє посилання:\n{link}")
 
 
 @dp.message(Command("stats"))
@@ -307,11 +419,10 @@ async def stats(msg: Message):
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_cb(cb):
-    key = cb.data.split(":", 1)[1]
-    p = PACKS[key]
+    p = PACKS[cb.data.split(":", 1)[1]]
     await bot.send_invoice(cb.from_user.id, title=p["title"],
                            description=f"{p['credits']} кредитів для {BOT_NAME}",
-                           payload=key, currency="XTR", provider_token="",
+                           payload=cb.data.split(":", 1)[1], currency="XTR", provider_token="",
                            prices=[LabeledPrice(label=p["title"], amount=p["stars"])])
     await cb.answer()
 
@@ -349,6 +460,41 @@ async def image_cmd(msg: Message):
         await msg.answer(f"Не вдалося намалювати: {e}")
 
 
+@dp.message(Command("tr"))
+async def tr_cmd(msg: Message):
+    text = msg.text.partition(" ")[2].strip()
+    if not text:
+        return await msg.answer("Напишіть: /tr текст для перекладу")
+    uid = msg.from_user.id
+    if not charge(uid, COSTS["translate"]):
+        return await need_more(msg, "translate")
+    await bot.send_chat_action(msg.chat.id, "typing")
+    try:
+        out = await gemini_one(f"Переклади це. Якщо текст українською — англійською, інакше — українською. "
+                               f"Поверни тільки переклад:\n\n{text}")
+        await reply_long(msg, out)
+    except Exception as e:
+        refund(uid, COSTS["translate"]); await msg.answer(f"Помилка: {e}")
+
+
+@dp.message(Command("read"))
+async def read_cmd(msg: Message):
+    url = msg.text.partition(" ")[2].strip()
+    if not url:
+        return await msg.answer("Напишіть: /read https://посилання")
+    uid = msg.from_user.id
+    if not charge(uid, COSTS["article"]):
+        return await need_more(msg, "article")
+    await msg.answer("Читаю сторінку…")
+    await bot.send_chat_action(msg.chat.id, "typing")
+    try:
+        art = await fetch_article(url)
+        out = await gemini_one(f"Стисло перекажи головне з цієї статті, 5–8 пунктів:\n\n{art}")
+        await reply_long(msg, "🔗 " + out)
+    except Exception as e:
+        refund(uid, COSTS["article"]); await msg.answer(f"Не вдалося: {e}")
+
+
 @dp.message(Command("council"))
 async def council_cmd(msg: Message):
     q = msg.text.partition(" ")[2].strip()
@@ -361,9 +507,66 @@ async def council_cmd(msg: Message):
     await bot.send_chat_action(msg.chat.id, "typing")
     res = await council(q)
     names = ", ".join(m["name"] for m in res["members"])
-    text = f"🧠 Спільна відповідь ({names}):\n\n{res['final']}"
-    for i in range(0, len(text), 4000):
-        await msg.answer(text[i:i + 4000])
+    await reply_long(msg, f"🧠 Спільна відповідь ({names}):\n\n{res['final']}")
+
+
+@dp.message(F.photo)
+async def on_photo(msg: Message):
+    uid = msg.from_user.id
+    if not charge(uid, COSTS["vision"]):
+        return await need_more(msg, "vision")
+    await bot.send_chat_action(msg.chat.id, "typing")
+    try:
+        f = await bot.get_file(msg.photo[-1].file_id)
+        data = (await bot.download_file(f.file_path)).read()
+        q = (msg.caption or "Що на цьому зображенні? Якщо є текст — розпізнай його.").strip()
+        out = await gemini_media(data, "image/jpeg", q)
+        await reply_long(msg, out or "…")
+    except Exception as e:
+        logging.exception("photo"); refund(uid, COSTS["vision"]); await msg.answer(f"Помилка: {e}")
+
+
+@dp.message(F.document)
+async def on_document(msg: Message):
+    uid = msg.from_user.id
+    doc = msg.document
+    mime = doc.mime_type or ""
+    if not (mime.startswith("image/") or mime == "application/pdf" or mime.startswith("text/")):
+        return await msg.answer("Поки вмію фото, PDF і текстові файли.")
+    if (doc.file_size or 0) > 15 * 1024 * 1024:
+        return await msg.answer("Файл завеликий (до 15 МБ).")
+    if not charge(uid, COSTS["vision"]):
+        return await need_more(msg, "vision")
+    await bot.send_chat_action(msg.chat.id, "typing")
+    try:
+        f = await bot.get_file(doc.file_id)
+        data = (await bot.download_file(f.file_path)).read()
+        q = (msg.caption or "Підсумуй цей документ і виклади головне.").strip()
+        if mime.startswith("text/"):
+            out = await gemini_one(f"{q}\n\n{data.decode('utf-8', 'ignore')[:12000]}")
+        else:
+            out = await gemini_media(data, mime, q)
+        await reply_long(msg, out or "…")
+    except Exception as e:
+        logging.exception("doc"); refund(uid, COSTS["vision"]); await msg.answer(f"Помилка: {e}")
+
+
+@dp.message(F.voice | F.audio)
+async def on_voice(msg: Message):
+    uid = msg.from_user.id
+    if not charge(uid, COSTS["voice"]):
+        return await need_more(msg, "voice")
+    await bot.send_chat_action(msg.chat.id, "typing")
+    obj = msg.voice or msg.audio
+    try:
+        f = await bot.get_file(obj.file_id)
+        data = (await bot.download_file(f.file_path)).read()
+        out = await gemini_media(data, obj.mime_type or "audio/ogg",
+                                 "Транскрибуй це аудіо його мовою. Якщо це питання чи прохання — "
+                                 "після транскрипції дай коротку відповідь.")
+        await reply_long(msg, "🎙 " + (out or "…"))
+    except Exception as e:
+        logging.exception("voice"); refund(uid, COSTS["voice"]); await msg.answer(f"Не вдалося розпізнати: {e}")
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
@@ -378,16 +581,13 @@ async def chat(msg: Message):
     try:
         answer = await ask_gemini(hist, PERSONA) or "…"
     except Exception as e:
-        logging.exception("chat")
-        hist.pop()
-        refund(uid, COSTS["chat"])
+        logging.exception("chat"); hist.pop(); refund(uid, COSTS["chat"])
         return await msg.answer(f"Помилка: {e}")
     hist.append({"role": "assistant", "content": answer})
-    for i in range(0, len(answer), 4000):
-        await msg.answer(answer[i:i + 4000])
+    await reply_long(msg, answer)
 
 
-# ================= API для міні-застосунку =================
+# ================= API застосунку =================
 from webapp import ICON_SVG, INDEX, MANIFEST, SW
 
 
@@ -403,8 +603,7 @@ async def auth(request) -> tuple[dict, int, str]:
         data = safe_parse_webapp_init_data(BOT_TOKEN, body.get("initData", ""))
     except Exception:
         raise web.HTTPUnauthorized(text="bad initData")
-    u = data.user
-    return body, u.id, (u.first_name or "")
+    return body, data.user.id, (data.user.first_name or "")
 
 
 def jres(**kw):
@@ -419,7 +618,7 @@ async def h_me(request):
     body, uid, name = await auth(request)
     get_credits(uid, name)
     return jres(name=name, owner=uid == OWNER_ID, credits=balance_text(uid),
-                costs=COSTS, daily=DAILY_FREE,
+                costs=COSTS, daily=DAILY_FREE, bot=BOT_USERNAME, uid=uid, ref_bonus=REF_BONUS,
                 packs=[{"id": k, **p} for k, p in PACKS.items()],
                 council=[n for n, _ in council_members()])
 
@@ -431,11 +630,58 @@ async def h_chat(request):
         return jres(error="порожнє повідомлення")
     if not charge(uid, COSTS["chat"]):
         return jres(error="no_credits")
+    system = PERSONA
+    role = ROLES.get(body.get("role"))
+    if role:
+        system = PERSONA + " " + role
     try:
-        return jres(answer=await ask_gemini(msgs, PERSONA), credits=balance_text(uid))
+        return jres(answer=await ask_gemini(msgs, system), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["chat"])
-        return jres(error=str(e)[:300])
+        refund(uid, COSTS["chat"]); return jres(error=str(e)[:300])
+
+
+async def h_text(request):
+    body, uid, _ = await auth(request)
+    instr = TEXT_MODES.get(body.get("mode"))
+    inp = (body.get("input") or "").strip()
+    if not instr or not inp:
+        return jres(error="оберіть тип і введіть текст")
+    if not charge(uid, COSTS["text"]):
+        return jres(error="no_credits")
+    try:
+        return jres(answer=await gemini_one(f"{instr}\n\n{inp}"), credits=balance_text(uid))
+    except Exception as e:
+        refund(uid, COSTS["text"]); return jres(error=str(e)[:300])
+
+
+async def h_translate(request):
+    body, uid, _ = await auth(request)
+    text = (body.get("text") or "").strip()
+    lang = (body.get("lang") or "англійську").strip()
+    if not text:
+        return jres(error="введіть текст")
+    if not charge(uid, COSTS["translate"]):
+        return jres(error="no_credits")
+    try:
+        out = await gemini_one(f"Переклади цей текст на {lang}. Поверни тільки переклад:\n\n{text}")
+        return jres(answer=out, credits=balance_text(uid))
+    except Exception as e:
+        refund(uid, COSTS["translate"]); return jres(error=str(e)[:300])
+
+
+async def h_article(request):
+    body, uid, _ = await auth(request)
+    url = (body.get("url") or "").strip()
+    if not url:
+        return jres(error="вставте посилання")
+    if not charge(uid, COSTS["article"]):
+        return jres(error="no_credits")
+    try:
+        art = await fetch_article(url)
+        out = await gemini_one(f"Стисло перекажи головне з цієї статті, 5–8 пунктів:\n\n{art}")
+        return jres(answer=out, credits=balance_text(uid))
+    except Exception as e:
+        refund(uid, COSTS["article"]); return jres(error=str(e)[:300])
 
 
 async def h_council(request):
@@ -454,6 +700,7 @@ async def h_image(request):
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         return jres(error="порожній опис")
+    prompt += IMAGE_STYLES.get(body.get("style", ""), "")
     if not charge(uid, COSTS["image"]):
         return jres(error="no_credits")
     try:
@@ -462,8 +709,36 @@ async def h_image(request):
             raise RuntimeError("модель не повернула картинку")
         return jres(image=base64.b64encode(data).decode(), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["image"])
-        return jres(error=str(e)[:300])
+        refund(uid, COSTS["image"]); return jres(error=str(e)[:300])
+
+
+async def h_media(request):
+    body, uid, _ = await auth(request)
+    b64 = body.get("data") or ""
+    mime = body.get("mime") or "application/octet-stream"
+    kind = "voice" if mime.startswith("audio/") else "vision"
+    if not b64:
+        return jres(error="немає файлу")
+    try:
+        data = base64.b64decode(b64)
+    except Exception:
+        return jres(error="пошкоджений файл")
+    if len(data) > 15 * 1024 * 1024:
+        return jres(error="файл завеликий (до 15 МБ)")
+    if not charge(uid, COSTS[kind]):
+        return jres(error="no_credits")
+    try:
+        if mime.startswith("audio/"):
+            prompt = "Транскрибуй це аудіо його мовою; якщо це питання — додай коротку відповідь."
+        else:
+            prompt = (body.get("prompt") or "Що тут? Якщо є текст — розпізнай і поясни.").strip()
+        if mime.startswith("text/"):
+            out = await gemini_one(f"{prompt}\n\n{data.decode('utf-8','ignore')[:12000]}")
+        else:
+            out = await gemini_media(data, mime, prompt)
+        return jres(answer=out, credits=balance_text(uid))
+    except Exception as e:
+        refund(uid, COSTS[kind]); return jres(error=str(e)[:300])
 
 
 async def h_invoice(request):
@@ -521,13 +796,17 @@ async def load_bot_info():
 
 
 async def start_web():
-    app = web.Application(client_max_size=2 * 1024 * 1024)
+    app = web.Application(client_max_size=20 * 1024 * 1024)
     app.add_routes([
         web.get("/", h_index),
         web.post("/api/me", h_me),
         web.post("/api/chat", h_chat),
+        web.post("/api/text", h_text),
+        web.post("/api/translate", h_translate),
+        web.post("/api/article", h_article),
         web.post("/api/council", h_council),
         web.post("/api/image", h_image),
+        web.post("/api/media", h_media),
         web.post("/api/invoice", h_invoice),
         web.post("/api/login_start", h_login_start),
         web.post("/api/login_check", h_login_check),
@@ -547,13 +826,16 @@ async def setup_profile():
         await bot.set_my_short_description(f"{BOT_NAME} — твій особистий ШІ на всі випадки.")
         await bot.set_my_description(
             f"Привіт! Я {BOT_NAME} 🛠\n"
-            "Відповідаю на будь-які питання, малюю картинки, а в «Раді ШІ» кілька моделей "
-            "сперечаються й дають тобі одну спільну відповідь.\nНатисни «Почати»!")
+            "Відповідаю на питання, малюю, перекладаю, читаю фото й документи, "
+            "слухаю голосові, а в «Раді ШІ» кілька моделей дають одну спільну відповідь.\nНатисни «Почати»!")
         await bot.set_my_commands([
             BotCommand(command="start", description="Почати"),
             BotCommand(command="council", description="Рада ШІ"),
             BotCommand(command="image", description="Намалювати картинку"),
-            BotCommand(command="balance", description="Баланс і ціни"),
+            BotCommand(command="tr", description="Переклад"),
+            BotCommand(command="read", description="Переказати статтю"),
+            BotCommand(command="invite", description="Запросити друга"),
+            BotCommand(command="balance", description="Баланс"),
             BotCommand(command="buy", description="Поповнити"),
         ])
         if PUBLIC_URL:
