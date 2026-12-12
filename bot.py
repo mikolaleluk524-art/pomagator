@@ -28,6 +28,8 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from google import genai
 from google.genai import types
 
+import dovidka
+
 env = os.getenv
 BOT_TOKEN = env("BOT_TOKEN", "")
 GEMINI_API_KEY = env("GEMINI_API_KEY", "")
@@ -54,7 +56,7 @@ PERSONA = env("PERSONA",
 
 # ---------- Тарифи ----------
 COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
-         "article": 2, "image": 3, "council": 4}
+         "article": 2, "image": 3, "council": 4, "dovidka": 2}
 FREE_START = 15
 DAILY_FREE = 5
 REF_BONUS = 30
@@ -375,6 +377,7 @@ async def start(msg: Message, command: CommandObject | None = None):
         "🌐 /tr текст — переклад.\n"
         "🔗 /read посилання — перекажу статтю.\n"
         "📷 Надішли фото, документ чи голосове — опрацюю.\n"
+        "🔎 /dovidka +380... — перевірка по джерелах.\n"
         "💎 /buy — тарифи, /invite — запросити друга.\n\n"
         f"Баланс: {balance_text(uid)}. Щодня — {DAILY_FREE} безкоштовних кредитів." + bonus,
         reply_markup=app_button())
@@ -572,6 +575,10 @@ async def on_voice(msg: Message):
 @dp.message(F.text & ~F.text.startswith("/"))
 async def chat(msg: Message):
     uid = msg.from_user.id
+    low = msg.text.lower()
+    for t in ("пробей ", "пробити ", "довідка "):
+        if low.startswith(t):
+            return await dovidka.obrobyty(msg, msg.text[len(t):])
     if not charge(uid, COSTS["chat"]):
         return await need_more(msg, "chat")
     hist = history.setdefault(uid, [])
@@ -741,6 +748,22 @@ async def h_media(request):
         refund(uid, COSTS[kind]); return jres(error=str(e)[:300])
 
 
+async def h_dovidka(request):
+    body, uid, _ = await auth(request)
+    raw = (body.get("query") or "").strip()
+    if not raw:
+        return jres(error="введіть запит")
+    try:
+        rez, tsina, zkeshu = await dovidka.perevirka(uid, raw)
+    except dovidka.BrakuieKredytiv as e:
+        return jres(error="no_credits", price=e.tsina)
+    except (ValueError, PermissionError, LookupError) as e:
+        return jres(error=str(e))
+    if not rez:
+        return jres(error="нічого не знайдено")
+    return jres(answer=dovidka.zvit_text(raw, rez), credits=balance_text(uid), cached=zkeshu)
+
+
 async def h_invoice(request):
     body, uid, _ = await auth(request)
     p = PACKS.get(body.get("pack"))
@@ -807,6 +830,7 @@ async def start_web():
         web.post("/api/council", h_council),
         web.post("/api/image", h_image),
         web.post("/api/media", h_media),
+        web.post("/api/dovidka", h_dovidka),
         web.post("/api/invoice", h_invoice),
         web.post("/api/login_start", h_login_start),
         web.post("/api/login_check", h_login_check),
@@ -834,6 +858,7 @@ async def setup_profile():
             BotCommand(command="image", description="Намалювати картинку"),
             BotCommand(command="tr", description="Переклад"),
             BotCommand(command="read", description="Переказати статтю"),
+            BotCommand(command="dovidka", description="Перевірка по джерелах"),
             BotCommand(command="invite", description="Запросити друга"),
             BotCommand(command="balance", description="Баланс"),
             BotCommand(command="buy", description="Поповнити"),
@@ -849,6 +874,8 @@ async def main():
     global http
     db_init()
     http = aiohttp.ClientSession()
+    dovidka.pidkliuchyty(dp, db=db, charge=charge, refund=refund,
+                         owner_id=OWNER_ID, packs=PACKS, http=http)
     await load_bot_info()
     await start_web()
     await setup_profile()
