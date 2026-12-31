@@ -9,6 +9,7 @@ import base64
 import datetime as dt
 import logging
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -28,8 +29,6 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from google import genai
 from google.genai import types
 
-import dovidka
-
 env = os.getenv
 BOT_TOKEN = env("BOT_TOKEN", "")
 GEMINI_API_KEY = env("GEMINI_API_KEY", "")
@@ -42,6 +41,10 @@ TEXT_MODEL = env("TEXT_MODEL", "gemini-3.8-flash")
 IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.1-flash-image")
 GROQ_MODEL = env("GROQ_MODEL", "llama-3.3-70b-versatile")
 CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-haiku-5-5")
+# Запасна текстова модель на випадок, якщо основна перевантажена (503).
+# Порожнє значення = лише повтори тією ж моделлю. Задається через змінну FALLBACK_MODEL.
+FALLBACK_MODEL = env("FALLBACK_MODEL", "")
+RETRY_N = int(env("RETRY_N", "4") or 4)
 
 PORT = int(env("PORT", "8080"))
 PUBLIC_URL = env("PUBLIC_URL", "")
@@ -56,10 +59,10 @@ PERSONA = env("PERSONA",
 
 # ---------- Тарифи ----------
 COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
-         "article": 2, "image": 3, "council": 4, "dovidka": 2}
+         "article": 2, "image": 3, "council": 4}
 FREE_START = 15
 DAILY_FREE = 5
-REF_BONUS = 30
+REF_BONUS = 30        # кредитів тому, хто запросив, і новачку
 PACKS = {
     "p100":  {"title": "100 кредитів",  "credits": 100,  "stars": 50},
     "p300":  {"title": "300 кредитів",  "credits": 300,  "stars": 125},
@@ -112,7 +115,6 @@ ICON: bytes | None = None
 # ================= База =================
 def db():
     return closing(sqlite3.connect(DB_PATH))
-
 
 def db_init():
     with db() as c:
@@ -191,14 +193,16 @@ def balance_text(uid: int) -> str:
 
 
 def apply_referral(uid: int, ref: int) -> int | None:
-    if ref <= 0 or ref == uid:
-        return None
+    """Нарахувати бонус, якщо uid новий і ref валідний. Повертає ref при успіху."""
+    if ref <= 0 or ref == uid or is_new_user(uid):
+        # is_new_user True означає, що рядка ще немає — створимо та позначимо
+        pass
     with db() as c:
         row = c.execute("SELECT referred_by FROM users WHERE user_id=?", (uid,)).fetchone()
         if row and row[0]:
-            return None
+            return None            # вже був запрошений
         if not c.execute("SELECT 1 FROM users WHERE user_id=?", (ref,)).fetchone():
-            return None
+            return None            # запрошувача не існує
     add_credits(uid, REF_BONUS)
     add_credits(ref, REF_BONUS)
     with db() as c:
@@ -208,12 +212,44 @@ def apply_referral(uid: int, ref: int) -> int | None:
 
 
 # ================= Моделі ШІ =================
+# Тимчасові збої Google (перевантаження моделі): модель ще жива, просто зайнята.
+_TRANSIENT = ("503", "UNAVAILABLE", "OVERLOADED", "HIGH DEMAND", "429",
+              "RESOURCE_EXHAUSTED", "500", "INTERNAL", "502", "504",
+              "DEADLINE", "TIMEOUT", "TEMPORAR")
+
+
+def _is_transient(e: Exception) -> bool:
+    s = f"{getattr(e, 'code', '')} {getattr(e, 'status', '')} {e}".upper()
+    return any(t in s for t in _TRANSIENT)
+
+
+async def gen_content(model: str, contents, config, fallback: str = ""):
+    """Виклик Gemini із авто-повтором на тимчасових збоях (503 high demand)
+    і, якщо задано, перемиканням на запасну модель."""
+    chain = [model] + ([fallback] if (fallback and fallback != model) else [])
+    attempts = [(m, a) for m in chain for a in range(RETRY_N)]
+    last = None
+    for i, (mdl, a) in enumerate(attempts):
+        try:
+            return await gclient.aio.models.generate_content(
+                model=mdl, contents=contents, config=config)
+        except Exception as e:
+            last = e
+            if not _is_transient(e):
+                raise
+            logging.warning("gemini transient (%s), спроба %d/%d",
+                            e.__class__.__name__, i + 1, len(attempts))
+            if i < len(attempts) - 1:
+                await asyncio.sleep(min(8.0, 2.0 ** a) + random.random())
+    raise last
+
 async def ask_gemini(messages: list[dict], system: str) -> str:
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
                  "parts": [{"text": m["content"]}]} for m in messages]
-    r = await gclient.aio.models.generate_content(
-        model=TEXT_MODEL, contents=contents,
-        config=types.GenerateContentConfig(system_instruction=system))
+    r = await gen_content(
+        TEXT_MODEL, contents,
+        types.GenerateContentConfig(system_instruction=system),
+        fallback=FALLBACK_MODEL)
     return r.text or ""
 
 
@@ -223,9 +259,10 @@ async def gemini_one(prompt: str, system: str = PERSONA) -> str:
 
 async def gemini_media(data: bytes, mime: str, prompt: str, system: str = PERSONA) -> str:
     part = types.Part.from_bytes(data=data, mime_type=mime)
-    r = await gclient.aio.models.generate_content(
-        model=TEXT_MODEL, contents=[part, prompt],
-        config=types.GenerateContentConfig(system_instruction=system))
+    r = await gen_content(
+        TEXT_MODEL, [part, prompt],
+        types.GenerateContentConfig(system_instruction=system),
+        fallback=FALLBACK_MODEL)
     return r.text or ""
 
 
@@ -304,9 +341,9 @@ async def council(question: str) -> dict:
 
 
 async def make_image(prompt: str) -> bytes | None:
-    r = await gclient.aio.models.generate_content(
-        model=IMAGE_MODEL, contents=prompt,
-        config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
+    r = await gen_content(
+        IMAGE_MODEL, prompt,
+        types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
     for part in r.candidates[0].content.parts:
         if getattr(part, "inline_data", None) and part.inline_data.data:
             return part.inline_data.data
@@ -350,7 +387,6 @@ async def reply_long(msg: Message, text: str):
     for i in range(0, len(text), 4000):
         await msg.answer(text[i:i + 4000])
 
-
 @dp.message(CommandStart())
 async def start(msg: Message, command: CommandObject | None = None):
     uid = msg.from_user.id
@@ -377,7 +413,6 @@ async def start(msg: Message, command: CommandObject | None = None):
         "🌐 /tr текст — переклад.\n"
         "🔗 /read посилання — перекажу статтю.\n"
         "📷 Надішли фото, документ чи голосове — опрацюю.\n"
-        "🔎 /dovidka +380... — перевірка по джерелах.\n"
         "💎 /buy — тарифи, /invite — запросити друга.\n\n"
         f"Баланс: {balance_text(uid)}. Щодня — {DAILY_FREE} безкоштовних кредитів." + bonus,
         reply_markup=app_button())
@@ -497,7 +532,6 @@ async def read_cmd(msg: Message):
     except Exception as e:
         refund(uid, COSTS["article"]); await msg.answer(f"Не вдалося: {e}")
 
-
 @dp.message(Command("council"))
 async def council_cmd(msg: Message):
     q = msg.text.partition(" ")[2].strip()
@@ -575,10 +609,6 @@ async def on_voice(msg: Message):
 @dp.message(F.text & ~F.text.startswith("/"))
 async def chat(msg: Message):
     uid = msg.from_user.id
-    low = msg.text.lower()
-    for t in ("пробей ", "пробити ", "довідка "):
-        if low.startswith(t):
-            return await dovidka.obrobyty(msg, msg.text[len(t):])
     if not charge(uid, COSTS["chat"]):
         return await need_more(msg, "chat")
     hist = history.setdefault(uid, [])
@@ -592,7 +622,6 @@ async def chat(msg: Message):
         return await msg.answer(f"Помилка: {e}")
     hist.append({"role": "assistant", "content": answer})
     await reply_long(msg, answer)
-
 
 # ================= API застосунку =================
 from webapp import ICON_SVG, INDEX, MANIFEST, SW
@@ -748,22 +777,6 @@ async def h_media(request):
         refund(uid, COSTS[kind]); return jres(error=str(e)[:300])
 
 
-async def h_dovidka(request):
-    body, uid, _ = await auth(request)
-    raw = (body.get("query") or "").strip()
-    if not raw:
-        return jres(error="введіть запит")
-    try:
-        rez, tsina, zkeshu = await dovidka.perevirka(uid, raw)
-    except dovidka.BrakuieKredytiv as e:
-        return jres(error="no_credits", price=e.tsina)
-    except (ValueError, PermissionError, LookupError) as e:
-        return jres(error=str(e))
-    if not rez:
-        return jres(error="нічого не знайдено")
-    return jres(answer=dovidka.zvit_text(raw, rez), credits=balance_text(uid), cached=zkeshu)
-
-
 async def h_invoice(request):
     body, uid, _ = await auth(request)
     p = PACKS.get(body.get("pack"))
@@ -830,7 +843,6 @@ async def start_web():
         web.post("/api/council", h_council),
         web.post("/api/image", h_image),
         web.post("/api/media", h_media),
-        web.post("/api/dovidka", h_dovidka),
         web.post("/api/invoice", h_invoice),
         web.post("/api/login_start", h_login_start),
         web.post("/api/login_check", h_login_check),
@@ -858,7 +870,6 @@ async def setup_profile():
             BotCommand(command="image", description="Намалювати картинку"),
             BotCommand(command="tr", description="Переклад"),
             BotCommand(command="read", description="Переказати статтю"),
-            BotCommand(command="dovidka", description="Перевірка по джерелах"),
             BotCommand(command="invite", description="Запросити друга"),
             BotCommand(command="balance", description="Баланс"),
             BotCommand(command="buy", description="Поповнити"),
@@ -874,8 +885,6 @@ async def main():
     global http
     db_init()
     http = aiohttp.ClientSession()
-    dovidka.pidkliuchyty(dp, db=db, charge=charge, refund=refund,
-                         owner_id=OWNER_ID, packs=PACKS, http=http)
     await load_bot_info()
     await start_web()
     await setup_profile()
