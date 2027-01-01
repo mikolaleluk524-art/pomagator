@@ -8,7 +8,9 @@ import asyncio
 import base64
 import datetime as dt
 import html as html_lib
+import ipaddress
 import math
+import socket
 import logging
 import os
 import random
@@ -19,7 +21,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -384,37 +386,50 @@ def _is_transient(e: Exception) -> bool:
     return any(t in s for t in _TRANSIENT)
 
 
-# Запасні легкі моделі: відповідають швидко й рідше бувають перевантажені.
-BACKUP_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
 CALL_TIMEOUT = float(env("CALL_TIMEOUT", "25"))
 BUSY_TEXT = "😔 ШІ зараз перевантажений. Спробуй ще раз за хвилину, кредити не списано."
 
 
-# Модель, що щойно зависла чи була зайнята, 10 хвилин не чіпаємо — одразу питаємо наступну.
+# Модель, що щойно зависла чи була зайнята, певний час не чіпаємо — одразу питаємо наступну.
 RESTING: dict[str, float] = {}
+# Порядок за швидкістю: перша відповідає за секунди, решта — запас. У кожної свій безкоштовний ліміт.
+CHAT_MODELS = [m.strip() for m in env("CHAT_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-flash-lite-latest").split(",") if m.strip()]
+HEDGE = float(env("HEDGE", "8"))
 
 
 async def gen_content(model: str, contents, config, fallback: str = ""):
-    """Виклик Gemini: не чекаємо зайняту модель довше CALL_TIMEOUT секунд і переходимо до наступної."""
-    # Картинки малює лише своя модель, тож для неї одна повторна спроба й більше часу.
-    picture = model == IMAGE_MODEL
-    chain = [model, model] if picture else [m for m in dict.fromkeys([model, fallback, *BACKUP_MODELS]) if m]
-    if not picture:
-        awake = [m for m in chain if RESTING.get(m, 0) < time.time()]
-        chain = awake or chain
-    last = None
-    for mdl in chain:
-        try:
-            return await asyncio.wait_for(gclient.aio.models.generate_content(
-                model=mdl, contents=contents, config=config), CALL_TIMEOUT * (3 if picture else 1))
-        except Exception as e:
-            last = e
-            # Модель зайнята, зависла чи її вже прибрали (404) — пробуємо наступну. Інше (ключ, запит) — одразу помилка.
-            gone = getattr(e, "code", None) == 404
-            if not (isinstance(e, asyncio.TimeoutError) or gone or _is_transient(e)):
-                raise
-            RESTING[mdl] = time.time() + 600
-            logging.warning("gemini %s: %s, далі", mdl, e.__class__.__name__)
+    """Питаємо першу модель; якщо мовчить HEDGE секунд або впала — одразу наступну, не кидаючи попередню. Береться перша відповідь."""
+    chain = [m for m in dict.fromkeys([*CHAT_MODELS, model, fallback]) if m]
+    chain = [m for m in chain if RESTING.get(m, 0) < time.time()] or chain
+
+    async def one(mdl):
+        r = await asyncio.wait_for(gclient.aio.models.generate_content(model=mdl, contents=contents, config=config), CALL_TIMEOUT)
+        if not (r.text or "").strip():
+            raise ApiError(503, "порожня відповідь")
+        return r
+    running: dict[asyncio.Task, str] = {}
+    last: Exception = ApiError(503, "нема моделі")
+    queue = list(chain)
+    try:
+        while queue or running:
+            if queue:
+                mdl = queue.pop(0)
+                running[asyncio.create_task(one(mdl))] = mdl
+            done, _ = await asyncio.wait(running, timeout=HEDGE if queue else None, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                mdl = running.pop(task)
+                e = task.exception()
+                if e is None:
+                    return task.result()
+                last = e
+                # Зайнята, зависла чи прибрана (404) — відпочиває. Інше (ключ, запит) — одразу помилка.
+                if not (isinstance(e, asyncio.TimeoutError) or getattr(e, "code", None) == 404 or _is_transient(e)):
+                    raise e
+                RESTING[mdl] = time.time() + (3600 if isinstance(e, asyncio.TimeoutError) else 300)
+                logging.warning("gemini %s: %s, далі", mdl, e.__class__.__name__)
+    finally:
+        for task in running:
+            task.cancel()
     raise last
 
 
@@ -831,12 +846,42 @@ async def make_clip(prompt: str, tall: bool) -> bytes:
     return await asyncio.to_thread(slideshow, [p for p in pictures if p], tall)
 
 
+class PublicOnly(aiohttp.ThreadedResolver):
+    """Чужі посилання — лише на публічні адреси: не у внутрішню мережу сервера. Діє і для переадресацій."""
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        found = await super().resolve(host, port, family)
+        if not found or any(not ipaddress.ip_address(a["host"]).is_global for a in found):
+            raise OSError("приватна адреса")
+        return found
+
+
 async def fetch_article(url: str) -> str:
     if not re.match(r"^https?://", url):
         raise RuntimeError("Потрібне посилання, що починається з http")
-    async with http.get(url, headers={"User-Agent": "Mozilla/5.0"},
-                        timeout=aiohttp.ClientTimeout(total=30)) as r:
-        html = await r.text(errors="ignore")
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=PublicOnly(), family=socket.AF_INET)) as web_out:
+        for _ in range(5):
+            host = (urlsplit(url).hostname or "").strip("[]")
+            try:   # адресу цифрами бібліотека не перевіряє через resolver
+                if not ipaddress.ip_address(host).is_global:
+                    raise RuntimeError("Не вдалося прочитати сторінку")
+            except ValueError:
+                pass
+            async with web_out.get(url, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=30)) as r:
+                if r.status in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                    url = urljoin(url, r.headers["Location"])
+                    if not url.startswith(("http://", "https://")):
+                        raise RuntimeError("Не вдалося прочитати сторінку")
+                    continue
+                raw = bytearray()
+                async for piece in r.content.iter_chunked(65536):
+                    raw += piece
+                    if len(raw) > 3_000_000:
+                        break
+                html = bytes(raw).decode(r.charset or "utf-8", errors="ignore")
+                break
+        else:
+            raise RuntimeError("Не вдалося прочитати сторінку")
     html = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
     text = re.sub(r"<[^>]+>", " ", html)
     text = re.sub(r"\s+", " ", text).strip()
