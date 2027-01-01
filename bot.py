@@ -41,8 +41,9 @@ OWNER_ID = int(env("OWNER_ID", "0") or 0)
 
 BOT_NAME = env("BOT_NAME", "Помагатор")
 TEXT_MODEL = env("TEXT_MODEL", "gemini-3.8-flash")
-IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.1-flash-lite-image")
-EXPERT_MODEL = env("EXPERT_MODEL", "gemini-4-neon")
+# Навмисно нова назва змінної: у старій IMAGE_MODEL на сервері стоїть удвічі дорожча модель.
+IMAGE_MODEL = env("DRAW_MODEL", "gemini-3.1-flash-lite-image")
+EXPERT_MODELS = [m.strip() for m in env("EXPERT_MODELS", "gemini-4-neon,gemini-4-hydrogen").split(",") if m.strip()]
 VIDEO_MODELS = [m.strip() for m in env("VIDEO_MODELS", "gemini-omni-1.2-flash,gemini-omni-1.1-flash").split(",") if m.strip()]
 # Картинки й відео Google робить лише за гроші власника, тому є стеля на добу для всього бота.
 IMAGES_PER_DAY = int(env("IMAGES_PER_DAY", "50"))
@@ -75,7 +76,10 @@ PERSONA = env("PERSONA",
 # Чесність перед тими, хто платить: характер свій, а мовні моделі всередині — готові.
 HONEST = (f" Якщо питають, хто ти чи на чому працюєш: ти {BOT_NAME}, авторський помічник; характер, пам'ять і функції "
           "власні, а всередині працюють готові мовні моделі інших компаній. Не кажи, що тебе навчили з нуля. "
-          "Хто саме автор, ти не знаєш.")
+          "Хто саме автор, ти не знаєш."
+          " Ти вмієш: відповідати, перекладати, читати фото, PDF і голосові, переказувати статті (/read), "
+          "радитись на кілька голосів (/council), писати реферати у Word (/referat), думати над складним (/expert), "
+          "малювати (/image) і знімати короткі відео (/video). Питають, що ти вмієш, — назви це коротко.")
 
 # ---------- Тарифи ----------
 COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
@@ -326,11 +330,18 @@ CALL_TIMEOUT = float(env("CALL_TIMEOUT", "25"))
 BUSY_TEXT = "😔 ШІ зараз перевантажений. Спробуй ще раз за хвилину, кредити не списано."
 
 
+# Модель, що щойно зависла чи була зайнята, 10 хвилин не чіпаємо — одразу питаємо наступну.
+RESTING: dict[str, float] = {}
+
+
 async def gen_content(model: str, contents, config, fallback: str = ""):
     """Виклик Gemini: не чекаємо зайняту модель довше CALL_TIMEOUT секунд і переходимо до наступної."""
     # Картинки малює лише своя модель, тож для неї одна повторна спроба й більше часу.
     picture = model == IMAGE_MODEL
     chain = [model, model] if picture else [m for m in dict.fromkeys([model, fallback, *BACKUP_MODELS]) if m]
+    if not picture:
+        awake = [m for m in chain if RESTING.get(m, 0) < time.time()]
+        chain = awake or chain
     last = None
     for mdl in chain:
         try:
@@ -342,12 +353,15 @@ async def gen_content(model: str, contents, config, fallback: str = ""):
             gone = getattr(e, "code", None) == 404
             if not (isinstance(e, asyncio.TimeoutError) or gone or _is_transient(e)):
                 raise
+            RESTING[mdl] = time.time() + 600
             logging.warning("gemini %s: %s, далі", mdl, e.__class__.__name__)
     raise last
 
 
 def oops(e: Exception) -> str:
     """Людям — зрозумілий текст замість технічної помилки."""
+    if "limit: 0" in str(e) or "billing" in str(e).lower() and "free_tier" in str(e):
+        return "🔧 Ця функція ще не ввімкнена. Кредити не списано."
     if isinstance(e, CantDo):
         return "🙈 Картинки, фото й відео зараз недоступні, лише текст і голос. Кредити не списано."
     if isinstance(e, asyncio.TimeoutError) or _is_transient(e):
@@ -433,12 +447,13 @@ async def ask_expert(question: str, system: str) -> str:
     if OPEN:
         return await ask_open([{"role": "user", "content": question}], system + EXPERT_SYS)
     config = types.GenerateContentConfig(system_instruction=system + EXPERT_SYS)
-    try:
-        r = await asyncio.wait_for(gclient.aio.models.generate_content(model=EXPERT_MODEL, contents=question, config=config), 120)
-        if r.text:
-            return r.text
-    except Exception as e:
-        logging.warning("expert %s: %s", EXPERT_MODEL, e.__class__.__name__)
+    for model in EXPERT_MODELS:
+        try:
+            r = await asyncio.wait_for(gclient.aio.models.generate_content(model=model, contents=question, config=config), 90)
+            if r.text:
+                return r.text
+        except Exception as e:
+            logging.warning("expert %s: %s", model, e.__class__.__name__)
     raise ApiError(503, "найсильніша модель недоступна")
 
 
