@@ -41,14 +41,19 @@ OWNER_ID = int(env("OWNER_ID", "0") or 0)
 
 BOT_NAME = env("BOT_NAME", "Помагатор")
 TEXT_MODEL = env("TEXT_MODEL", "gemini-3.8-flash")
-IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.1-flash-image")
+IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.1-flash-lite-image")
+EXPERT_MODEL = env("EXPERT_MODEL", "gemini-4-neon")
+VIDEO_MODELS = [m.strip() for m in env("VIDEO_MODELS", "gemini-omni-1.2-flash,gemini-omni-1.1-flash").split(",") if m.strip()]
+# Картинки й відео Google робить лише за гроші власника, тому є стеля на добу для всього бота.
+IMAGES_PER_DAY = int(env("IMAGES_PER_DAY", "50"))
+VIDEOS_PER_DAY = int(env("VIDEOS_PER_DAY", "5"))
 # Власний рушій: відкрита модель на будь-якому сервері з OpenAI-сумісним API. Є ключ — Gemini не використовується зовсім.
 # Щоб переїхати на свій сервер (vLLM, Ollama), досить змінити OPEN_BASE_URL.
 OPEN_API_KEY = env("OPEN_API_KEY", "") or GROQ_API_KEY
 OPEN_BASE_URL = env("OPEN_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 OPEN_MODELS = [m.strip() for m in env("OPEN_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",") if m.strip()]
 SPEECH_MODEL = env("SPEECH_MODEL", "whisper-large-v3-turbo")
-OPEN = bool(OPEN_API_KEY)
+OPEN = bool(OPEN_API_KEY) and not GEMINI_API_KEY  # Gemini нема зовсім; інакше відкрита модель — запасна
 CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-haiku-5-5")
 # Запасна текстова модель на випадок, якщо основна перевантажена (503).
 # Порожнє значення = лише повтори тією ж моделлю. Задається через змінну FALLBACK_MODEL.
@@ -74,7 +79,7 @@ HONEST = (f" Якщо питають, хто ти чи на чому працю�
 
 # ---------- Тарифи ----------
 COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
-         "article": 2, "image": 3, "council": 4}
+         "article": 2, "image": 10, "council": 4, "expert": 10, "referat": 15, "video": 200}
 FREE_START = 15
 DAILY_FREE = 5
 REF_BONUS = 30        # кредитів тому, хто запросив, і новачку
@@ -138,12 +143,33 @@ def db_init():
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS memory (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, fact TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS talk (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS made (day TEXT, kind TEXT, n INTEGER, PRIMARY KEY(day, kind))")
         c.execute("CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER, pack TEXT, stars INTEGER, created TEXT)")
         try:
             c.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0")
         except Exception:
             pass
         c.commit()
+
+
+def has_paid(uid: int) -> bool:
+    with db() as c:
+        return uid == OWNER_ID or c.execute("SELECT 1 FROM payments WHERE user_id=? LIMIT 1", (uid,)).fetchone() is not None
+
+
+def take_slot(kind: str, limit: int) -> bool:
+    """Місце в добовій стелі; займаємо до запиту, щоб одночасні запити її не перевищили."""
+    day = dt.date.today().isoformat()
+    with db() as c:
+        c.execute("INSERT OR IGNORE INTO made VALUES (?,?,0)", (day, kind))
+        ok = c.execute("UPDATE made SET n=n+1 WHERE day=? AND kind=? AND n<?", (day, kind, limit)).rowcount == 1
+        c.commit()
+    return ok
+
+
+def free_slot(kind: str):
+    with db() as c:
+        c.execute("UPDATE made SET n=MAX(n-1,0) WHERE day=? AND kind=?", (dt.date.today().isoformat(), kind)); c.commit()
 
 
 # ---------- Пам'ять ----------
@@ -323,7 +349,7 @@ async def gen_content(model: str, contents, config, fallback: str = ""):
 def oops(e: Exception) -> str:
     """Людям — зрозумілий текст замість технічної помилки."""
     if isinstance(e, CantDo):
-        return "🙈 Поки не вмію працювати із зображеннями, лише з текстом і голосом. Кредити не списано."
+        return "🙈 Картинки, фото й відео зараз недоступні, лише текст і голос. Кредити не списано."
     if isinstance(e, asyncio.TimeoutError) or _is_transient(e):
         return BUSY_TEXT
     return "😔 Не вийшло відповісти. Спробуй ще раз, кредити не списано."
@@ -389,11 +415,129 @@ async def ask_gemini(messages: list[dict], system: str) -> str:
         return await ask_open(messages, system)
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
                  "parts": [{"text": m["content"]}]} for m in messages]
-    r = await gen_content(
-        TEXT_MODEL, contents,
-        types.GenerateContentConfig(system_instruction=system),
-        fallback=FALLBACK_MODEL)
-    return r.text or ""
+    try:
+        r = await gen_content(TEXT_MODEL, contents, types.GenerateContentConfig(system_instruction=system), fallback=FALLBACK_MODEL)
+        return r.text or ""
+    except Exception as e:
+        if not OPEN_API_KEY:
+            raise
+        logging.warning("gemini не відповів (%s), беру відкриту модель", e.__class__.__name__)
+        return await ask_open(messages, system)
+
+
+EXPERT_SYS = (" Зараз режим «Експерт»: думай ретельно, перевіряй себе, розклади задачу на кроки, "
+              "познач, у чому впевнений, а що варто перевірити, і закінчи чітким висновком.")
+
+
+async def ask_expert(question: str, system: str) -> str:
+    if OPEN:
+        return await ask_open([{"role": "user", "content": question}], system + EXPERT_SYS)
+    config = types.GenerateContentConfig(system_instruction=system + EXPERT_SYS)
+    try:
+        r = await asyncio.wait_for(gclient.aio.models.generate_content(model=EXPERT_MODEL, contents=question, config=config), 120)
+        if r.text:
+            return r.text
+    except Exception as e:
+        logging.warning("expert %s: %s", EXPERT_MODEL, e.__class__.__name__)
+    raise ApiError(503, "найсильніша модель недоступна")
+
+
+async def make_video(prompt: str, tall: bool = True) -> bytes:
+    if OPEN or not GEMINI_API_KEY:
+        raise CantDo("відео")
+    last = None
+    for model in VIDEO_MODELS:
+        try:
+            async with http.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={"model": model, "input": prompt,
+                      "response_format": {"type": "video", "resolution": "720p", "aspect_ratio": "9:16" if tall else "16:9"}},
+                timeout=aiohttp.ClientTimeout(total=420),
+            ) as r:
+                if r.status != 200:
+                    raise ApiError(r.status, await r.text())
+                answer = await r.json()
+        except ApiError as e:
+            last = e
+            if e.code != 404:      # лише «такої моделі нема» веде до наступної: за решту можна заплатити двічі
+                raise
+            continue
+        for step in answer.get("steps") or []:
+            content = step.get("content") or []
+            for item in content if isinstance(content, list) else [content]:
+                if item.get("type") == "video" and item.get("data"):
+                    return base64.b64decode(item["data"])
+        raise ApiError(422, "без відео")
+    raise last or CantDo("відео")
+
+
+REFERAT_SYS = ("Ти пишеш навчальний реферат українською: ясно, структуровано, науково-популярним стилем. "
+               "Не вигадуй джерел, цитат, дат і цифр; якщо не певен — пиши без них. Без розмітки, лише абзаци.")
+
+
+async def make_referat(topic: str) -> tuple[str, bytes]:
+    plan = await ask_gemini([{"role": "user", "content": f"Тема реферату: {topic}\nСклади план: рівно 5 розділів основної частини. "
+                              "Поверни лише назви, кожну з нового рядка, без номерів."}], REFERAT_SYS)
+    heads = [re.sub(r"^[\s\d.)*•#-]+", "", l).strip(" *") for l in plan.splitlines()]
+    heads = [h for h in heads if h][:5]
+    if len(heads) < 3:
+        raise ApiError(503, "порожній план")
+    allh = ["Вступ", *heads, "Висновки"]
+    gate = asyncio.Semaphore(2)
+
+    async def part(h):
+        async with gate:
+            return await ask_gemini([{"role": "user", "content": f"Тема реферату: {topic}\nПлан: {'; '.join(allh)}\n"
+                                      f"Напиши лише частину «{h}»: {'150–200' if h in ('Вступ', 'Висновки') else '350–450'} слів. "
+                                      "Не повторюй назву й не переказуй інші частини."}], REFERAT_SYS)
+    texts = await asyncio.gather(*[part(h) for h in allh])
+    if not all(t.strip() for t in texts):
+        raise ApiError(503, "порожній розділ")
+    return topic, await asyncio.to_thread(referat_docx, topic, list(zip(allh, texts)))
+
+
+def referat_docx(topic: str, parts: list[tuple[str, str]]) -> bytes:
+    import io
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.shared import Cm, Pt, RGBColor
+    d = Document()
+    sec = d.sections[0]
+    sec.page_width, sec.page_height = Cm(21), Cm(29.7)
+    sec.left_margin, sec.right_margin, sec.top_margin, sec.bottom_margin = Cm(3), Cm(1.5), Cm(2), Cm(2)
+    for name, size in (("Normal", 14), ("Heading 1", 16)):
+        st = d.styles[name]
+        st.font.name, st.font.size, st.font.color.rgb = "Times New Roman", Pt(size), RGBColor(0, 0, 0)
+        fonts = st.element.get_or_add_rPr().get_or_add_rFonts()
+        for a in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            fonts.set(qn(a), "Times New Roman")
+        for a in ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme"):
+            fonts.attrib.pop(qn(a), None)
+    d.styles["Normal"].paragraph_format.line_spacing = 1.5
+    d.styles["Normal"].paragraph_format.space_after = Pt(0)
+    d.styles["Heading 1"].paragraph_format.space_after = Pt(12)
+    for text, size, before in (("РЕФЕРАТ", 20, 200), (f"на тему: «{topic}»", 16, 12)):
+        p = d.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_before = Pt(before)
+        r = p.add_run(text); r.bold = True; r.font.size = Pt(size)
+    d.add_page_break()
+    d.add_paragraph().add_run("Зміст").bold = True
+    for n, (h, _) in enumerate(parts, 1):
+        d.add_paragraph(f"{n}. {h}")
+    for n, (h, text) in enumerate(parts):
+        head = d.add_heading(h, 1)
+        if n == 0:
+            head.paragraph_format.page_break_before = True
+        for para in re.split(r"\n+", text.replace("**", "").strip()):
+            if para.strip():
+                p = d.add_paragraph(para.strip())
+                p.paragraph_format.first_line_indent = Cm(1.25); p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    d.add_heading("Список джерел", 1)
+    d.add_paragraph("Додайте тут джерела, якими користувались, і звірте з ними факти.")
+    out = io.BytesIO(); d.save(out)
+    return out.getvalue()
 
 
 async def gemini_one(prompt: str, system: str = PERSONA + HONEST) -> str:
@@ -619,7 +763,9 @@ async def start(msg: Message, command: CommandObject | None = None):
         "💬 Просто напиши питання\n"
         + ("🎙 Надішли голосове, PDF чи текстовий файл — розберуся\n" if OPEN else "📷 Надішли фото, документ чи голосове — розберуся\n") +
         "🧠 /council — рада: кілька поглядів і один висновок\n"
-        + ("" if OPEN else "🎨 /image — намалюю картинку\n") +
+        + ("" if OPEN else "🎨 /image — намалюю картинку\n🎬 /video — зніму коротке відео\n") +
+        "📚 /referat — реферат файлом Word\n"
+        "🎓 /expert — найсильніша модель для складного\n"
         "🌐 /tr — переклад · 🔗 /read — перекажу статтю\n"
         "📌 Напиши «запам'ятай, що я…» — і я не забуду\n\n"
         f"Баланс: {balance_text(uid)}. Щодня до {DAILY_FREE} кредитів безкоштовно.\n"
@@ -758,24 +904,123 @@ async def paid(msg: Message):
         await msg.answer(f"Оплату отримано ✅ +{p['credits']} кредитів. Баланс: {balance_text(uid)}")
 
 
+ONLY_PAID = ("🎨 Картинки й відео доступні після першої покупки кредитів: кожна коштує нам справжніх грошей.\n"
+             "Решта функцій безкоштовна в межах щоденних кредитів.")
+
+
+async def paid_media(msg: Message, uid: int, kind: str, limit: int) -> bool:
+    """Перевірки перед дорогим запитом. True — кредити списано й місце зайнято."""
+    if not has_paid(uid):
+        await msg.answer(ONLY_PAID, reply_markup=buy_keyboard()); return False
+    if not take_slot(kind, limit):
+        await msg.answer("На сьогодні всі місця зайняті, спробуй завтра 🙏"); return False
+    if not charge(uid, COSTS[kind]):
+        free_slot(kind); await need_more(msg, kind); return False
+    return True
+
+
+async def do_image(msg: Message, uid: int, prompt: str):
+    if not await paid_media(msg, uid, "image", IMAGES_PER_DAY):
+        return
+    try:
+        async with ChatActionSender.upload_photo(chat_id=msg.chat.id, bot=bot):
+            data = await make_image(prompt)
+        if not data:
+            raise RuntimeError("порожня відповідь")
+    except Exception as e:
+        logging.exception("image"); refund(uid, COSTS["image"]); free_slot("image")
+        return await msg.answer(oops(e))
+    await msg.answer_photo(BufferedInputFile(data, "image.png"), caption="🎨 " + prompt[:900])
+
+
+VIDEO_ASK: dict[int, str] = {}
+
+
+async def ask_video(msg: Message, uid: int, prompt: str):
+    if not has_paid(uid):
+        return await msg.answer(ONLY_PAID, reply_markup=buy_keyboard())
+    VIDEO_ASK[uid] = prompt[:1500]
+    await msg.answer(f"🎬 Зняти коротке відео за {COSTS['video']} кредитів?\n\n{prompt[:600]}",
+                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                         InlineKeyboardButton(text="📱 Вертикальне", callback_data="video:tall"),
+                         InlineKeyboardButton(text="🖥 Горизонтальне", callback_data="video:wide")],
+                         [InlineKeyboardButton(text="Ні", callback_data="video:no")]]))
+
+
+@dp.callback_query(F.data.startswith("video:"))
+async def video_cb(cb):
+    await cb.answer()
+    uid = cb.from_user.id
+    prompt = VIDEO_ASK.pop(uid, None)     # друге натискання вдруге не списує
+    if not isinstance(cb.message, Message) or not prompt:
+        return
+    if cb.data == "video:no":
+        return await cb.message.answer("Добре, не знімаю.")
+    if not await paid_media(cb.message, uid, "video", VIDEOS_PER_DAY):
+        return
+    await cb.message.answer("🎬 Знімаю… Це може зайняти кілька хвилин.")
+    try:
+        async with ChatActionSender.upload_video(chat_id=cb.message.chat.id, bot=bot):
+            data = await make_video(prompt, cb.data == "video:tall")
+    except Exception as e:
+        logging.exception("video"); refund(uid, COSTS["video"]); free_slot("video")
+        return await cb.message.answer(oops(e))
+    await cb.message.answer_video(BufferedInputFile(data, "video.mp4"), caption="🎬 Створено ШІ")
+
+
 @dp.message(Command("image"))
 async def image_cmd(msg: Message):
     prompt = msg.text.partition(" ")[2].strip()
     if not prompt:
-        return await msg.answer("Напишіть опис: /image кіт-космонавт над Києвом")
-    uid = msg.from_user.id
-    if not charge(uid, COSTS["image"]):
-        return await need_more(msg, "image")
-    await bot.send_chat_action(msg.chat.id, "upload_photo")
+        return await msg.answer("Напиши опис: /image кіт-космонавт над Києвом")
+    await do_image(msg, msg.from_user.id, prompt)
+
+
+@dp.message(Command("video"))
+async def video_cmd(msg: Message):
+    prompt = msg.text.partition(" ")[2].strip()
+    if not prompt:
+        return await msg.answer("Напиши, що зняти: /video кіт грає на бандурі, вечір, м'яке світло")
+    await ask_video(msg, msg.from_user.id, prompt)
+
+
+@dp.message(Command("expert"))
+async def expert_cmd(msg: Message):
+    q, uid = msg.text.partition(" ")[2].strip(), msg.from_user.id
+    if not q:
+        return await msg.answer("Напиши складне питання: /expert чи вигідно брати авто в лізинг?")
+    if not charge(uid, COSTS["expert"]):
+        return await need_more(msg, "expert")
     try:
-        data = await make_image(prompt)
-        if not data:
-            raise RuntimeError("порожня відповідь")
-        await msg.answer_photo(BufferedInputFile(data, "image.png"), caption=prompt[:1000])
+        async with ChatActionSender.typing(chat_id=msg.chat.id, bot=bot):
+            out = await ask_expert(q, persona_for(uid))
     except Exception as e:
-        logging.exception("image")
-        refund(uid, COSTS["image"])
-        await msg.answer(oops(e))
+        logging.exception("expert"); refund(uid, COSTS["expert"]); return await msg.answer(oops(e))
+    talk_add(uid, q, out)
+    await reply_long(msg, "🎓 " + out, more_kb())
+
+
+async def do_referat(msg: Message, uid: int, topic: str):
+    topic = " ".join(topic.split()).strip(" «»\"'.")[:200]
+    if not charge(uid, COSTS["referat"]):
+        return await need_more(msg, "referat")
+    await msg.answer("📚 Пишу реферат, це кілька хвилин…")
+    try:
+        async with ChatActionSender.upload_document(chat_id=msg.chat.id, bot=bot):
+            _, data = await make_referat(topic)
+    except Exception as e:
+        logging.exception("referat"); refund(uid, COSTS["referat"]); return await msg.answer(oops(e))
+    name = re.sub(r"[^\w -]+", "", topic)[:60].strip() or "тема"
+    await msg.answer_document(BufferedInputFile(data, f"Реферат {name}.docx"),
+                              caption="📚 Готово. Перевір факти й додай свої джерела: ШІ може помилятись.")
+
+
+@dp.message(Command("referat"))
+async def referat_cmd(msg: Message):
+    topic = msg.text.partition(" ")[2].strip()
+    if not topic:
+        return await msg.answer("Напиши тему: /referat Козацька доба в Україні")
+    await do_referat(msg, msg.from_user.id, topic)
 
 
 @dp.message(Command("tr"))
@@ -889,6 +1134,11 @@ async def on_voice(msg: Message):
 REMEMBER = re.compile(r"^\s*(?:запам['’ʼ`]?ятай|запомни)\b[\s,:—-]*(?:що|что)?\s*(.+)$", re.I | re.S)
 
 
+DRAW = re.compile(r"^\s*(?:намалюй|нарисуй|згенеруй (?:картинку|зображення))(?:\s+мені)?[\s:,-]+(.{3,})$", re.I | re.S)
+FILM = re.compile(r"^\s*(?:зроби|створи|зніми|згенеруй|сделай)(?:\s+мені)?\s+(?:відео|видео|ролик)(?:\s+(?:про|як|де|з|із))?[\s:,-]+(.{3,})$", re.I | re.S)
+ESSAY = re.compile(r"^\s*(?:напиши|зроби|створи|сделай)(?:\s+мені)?\s+реферат(?:\s+(?:на тему|про|о))?[\s:,-]+(.{3,})$", re.I | re.S)
+
+
 async def talk_answer(msg: Message, uid: int, question: str):
     if not charge(uid, COSTS["chat"]):
         return await need_more(msg, "chat")
@@ -924,6 +1174,10 @@ async def chat(msg: Message):
         ok = remember(uid, hit[1])
         return await msg.answer("📌 Запам'ятав. Усе, що знаю про тебе: /memory" if ok
                                 else f"Пам'ять повна ({MEMORY_MAX} записів). Стерти: /forget")
+    for rule, do in ((DRAW, do_image), (FILM, ask_video), (ESSAY, do_referat)):
+        hit = rule.match(msg.text)
+        if hit:
+            return await do(msg, uid, hit[1].strip())
     await talk_answer(msg, uid, msg.text)
 
 # ================= API застосунку =================
@@ -1040,15 +1294,19 @@ async def h_image(request):
     if not prompt:
         return jres(error="порожній опис")
     prompt += IMAGE_STYLES.get(body.get("style", ""), "")
+    if not has_paid(uid):
+        return jres(error="Картинки доступні після першої покупки кредитів")
+    if not take_slot("image", IMAGES_PER_DAY):
+        return jres(error="На сьогодні всі місця зайняті, спробуй завтра")
     if not charge(uid, COSTS["image"]):
-        return jres(error="no_credits")
+        free_slot("image"); return jres(error="no_credits")
     try:
         data = await make_image(prompt)
         if not data:
             raise RuntimeError("модель не повернула картинку")
         return jres(image=base64.b64encode(data).decode(), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["image"]); return jres(error=oops(e))
+        refund(uid, COSTS["image"]); free_slot("image"); return jres(error=oops(e))
 
 
 async def h_media(request):
@@ -1170,7 +1428,9 @@ async def setup_profile():
         await bot.set_my_commands([
             BotCommand(command="start", description="Почати"),
             BotCommand(command="council", description="Рада ШІ"),
-            *([] if OPEN else [BotCommand(command="image", description="Намалювати картинку")]),
+            *([] if OPEN else [BotCommand(command="image", description="Намалювати картинку"), BotCommand(command="video", description="Зняти відео")]),
+            BotCommand(command="referat", description="Реферат у Word"),
+            BotCommand(command="expert", description="Складне питання"),
             BotCommand(command="tr", description="Переклад"),
             BotCommand(command="read", description="Переказати статтю"),
             BotCommand(command="memory", description="Що я про тебе пам'ятаю"),
