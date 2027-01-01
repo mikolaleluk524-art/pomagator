@@ -8,6 +8,7 @@ import asyncio
 import base64
 import datetime as dt
 import html as html_lib
+import math
 import logging
 import os
 import random
@@ -48,13 +49,16 @@ IMAGE_MODEL = env("DRAW_MODEL", "gemini-3.1-flash-lite-image")
 EXPERT_MODELS = [m.strip() for m in env("EXPERT_MODELS", "gemini-4-neon,gemini-4-hydrogen").split(",") if m.strip()]
 VIDEO_MODELS = [m.strip() for m in env("VIDEO_MODELS", "gemini-omni-1.2-flash,gemini-omni-1.1-flash").split(",") if m.strip()]
 # Картинки й відео Google робить лише за гроші власника, тому є стеля на добу для всього бота.
-# Хто малює. Cloudflare: безкоштовна добова норма, ключ вписує власник. Google: лише з оплатою, тоді GOOGLE_PAID=1.
+# Хто малює. Cloudflare: безкоштовна добова норма, ключ вписує власник. Google: окремий ключ GEMINI_PAID_KEY з оплатою.
+# Звичайний чат лишається на GEMINI_API_KEY без оплати: інакше Google брав би гроші й за кожну безкоштовну відповідь.
 # Pollinations без ключа — тільки для власника: маленький логотип, по одному малюнку, дозвіл на продаж не підтверджено.
 CF_ACCOUNT = env("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CF_TOKEN = env("CLOUDFLARE_API_TOKEN", "").strip()
-GOOGLE_PAID = env("GOOGLE_PAID", "") == "1"
+GEMINI_PAID_KEY = env("GEMINI_PAID_KEY", "").strip()
+GOOGLE_PAID = bool(GEMINI_PAID_KEY)
 SELL_IMAGES = bool(CF_ACCOUNT and CF_TOKEN) or GOOGLE_PAID
 SELL_VIDEO = GOOGLE_PAID
+SELL_EXPERT = GOOGLE_PAID
 SOON = "🔧 Це ще готується. Кредити не списано, решта функцій працює."
 IMAGES_PER_DAY = int(env("IMAGES_PER_DAY", "50"))
 VIDEOS_PER_DAY = int(env("VIDEOS_PER_DAY", "5"))
@@ -88,27 +92,44 @@ HONEST = (f" Якщо питають, хто ти чи на чому працю�
           "власні, а всередині працюють готові мовні моделі інших компаній. Не кажи, що тебе навчили з нуля. "
           "Хто саме автор, ти не знаєш."
           " Ти вмієш: відповідати, перекладати, читати фото, PDF і голосові, переказувати статті (/read), "
-          "радитись на кілька голосів (/council), писати реферати у Word (/referat), думати над складним (/expert), "
+          "радитись на кілька голосів (/council), писати реферати у Word (/referat), "
           "{media}Питають, що ти вмієш, — назви це коротко.")
 
 
 def honest(uid: int = 0) -> str:
     owner = bool(uid) and uid == OWNER_ID
-    can = (["малювати (/image)"] if owner or SELL_IMAGES else []) + (["робити короткі відео (/video)"] if owner or SELL_VIDEO else [])
+    can = (["малювати (/image)"] if owner or SELL_IMAGES else []) + (["робити короткі відео (/video)"] if owner or SELL_VIDEO else []) + (["думати над складним (/expert)"] if owner or SELL_EXPERT else [])
     return HONEST.replace("{media}", "а ще " + " і ".join(can) + ". " if can else "Малювати й знімати відео поки не вмієш. ")
 
 
 # ---------- Тарифи ----------
-COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
-         "article": 2, "image": 10, "council": 4, "expert": 10, "referat": 15, "video": 200}
-FREE_START = 15
-DAILY_FREE = 5
-REF_BONUS = 30        # кредитів тому, хто запросив, і новачку
+# Ціна дорогих функцій = MARGIN × найбільша можлива витрата, навіть коли кредити куплено найвигіднішим пакетом.
+MARGIN = float(env("MARGIN", "3"))
+STAR_USD = 0.013          # стільки власник отримує за зірку при виведенні
+EXPERT_TOKENS = 4000      # стеля довжини відповіді, щоб витрата була передбачувана
+SPEND_USD = {             # витрата на один запит, долари (ціни Google на 01.01.2027)
+    "image": 0.035,       # $0.0336 за малюнок
+    "video": 0.75,        # до 10 с по ~$0.07
+    "expert": 0.0705,     # до 4000 токенів відповіді по $15/млн + запит по $3/млн
+}
 PACKS = {
     "p100":  {"title": "100 кредитів",  "credits": 100,  "stars": 50},
     "p300":  {"title": "300 кредитів",  "credits": 300,  "stars": 125},
+    "p500":  {"title": "500 кредитів",  "credits": 500,  "stars": 200},
     "p1000": {"title": "1000 кредитів", "credits": 1000, "stars": 350},
 }
+
+
+def fair_price(usd: float) -> int:
+    credit = min(p["stars"] / p["credits"] for p in PACKS.values()) * STAR_USD
+    return math.ceil(MARGIN * usd / credit / 5) * 5
+
+
+COSTS = {"chat": 1, "text": 1, "translate": 1, "voice": 1, "vision": 2,
+         "article": 2, "council": 4, "referat": 15, **{k: fair_price(v) for k, v in SPEND_USD.items()}}
+FREE_START = 15
+DAILY_FREE = 5
+REF_BONUS = 30        # кредитів тому, хто запросив, і новачку
 
 # ---------- Готові помічники (ролі) ----------
 ROLES = {
@@ -144,6 +165,7 @@ IMAGE_STYLES = {
 
 logging.basicConfig(level=logging.INFO)
 gclient = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY and not OPEN else None
+paid_client = genai.Client(api_key=GEMINI_PAID_KEY) if GEMINI_PAID_KEY else None
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 http: aiohttp.ClientSession | None = None
@@ -167,6 +189,10 @@ def db_init():
         c.execute("CREATE TABLE IF NOT EXISTS waiting (user_id INTEGER PRIMARY KEY, kind TEXT, text TEXT, at INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS made (day TEXT, kind TEXT, n INTEGER, PRIMARY KEY(day, kind))")
         c.execute("CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER, pack TEXT, stars INTEGER, created TEXT)")
+        try:   # скільки з балансу куплено: дороге оплачується лише купленим
+            c.execute("ALTER TABLE users ADD COLUMN paid INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
         try:
             c.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0")
         except Exception:
@@ -286,13 +312,24 @@ def get_credits(uid: int, name: str = "") -> int:
         return credits
 
 
-def charge(uid: int, cost: int) -> bool:
+def paid_credits(uid: int) -> int:
+    with db() as c:
+        row = c.execute("SELECT MIN(COALESCE(paid,0), credits) FROM users WHERE user_id=?", (uid,)).fetchone()
+    return (row[0] or 0) if row else 0
+
+
+def charge(uid: int, cost: int, bought: bool = False) -> bool:
+    """bought=True — лише з куплених кредитів: безкоштовні й бонусні на дороге не йдуть."""
     if uid == OWNER_ID:
         return True
     get_credits(uid)
     with db() as c:
-        cur = c.execute("UPDATE users SET credits=credits-?, msgs=msgs+1 WHERE user_id=? AND credits>=?",
-                        (cost, uid, cost))
+        if bought:
+            cur = c.execute("UPDATE users SET credits=credits-?, paid=paid-?, msgs=msgs+1 WHERE user_id=? AND credits>=? AND COALESCE(paid,0)>=?",
+                            (cost, cost, uid, cost, cost))
+        else:   # звичайне — спершу з безкоштовних
+            cur = c.execute("UPDATE users SET credits=credits-?, paid=MIN(COALESCE(paid,0), credits-?), msgs=msgs+1 WHERE user_id=? AND credits>=?",
+                            (cost, cost, uid, cost))
         c.commit()
         return cur.rowcount == 1
 
@@ -304,9 +341,12 @@ def add_credits(uid: int, n: int):
         c.commit()
 
 
-def refund(uid: int, cost: int):
+def refund(uid: int, cost: int, bought: bool = False):
     if uid != OWNER_ID:
         add_credits(uid, cost)
+        if bought:
+            with db() as c:
+                c.execute("UPDATE users SET paid=COALESCE(paid,0)+? WHERE user_id=?", (cost, uid)); c.commit()
 
 
 def balance_text(uid: int) -> str:
@@ -464,30 +504,34 @@ EXPERT_SYS = (" Зараз режим «Експерт»: думай ретел�
 
 
 async def ask_expert(question: str, system: str, owner: bool = False) -> str:
-    if OPEN:
-        return await ask_open([{"role": "user", "content": question}], system + EXPERT_SYS)
-    config = types.GenerateContentConfig(system_instruction=system + EXPERT_SYS)
-    for model in EXPERT_MODELS:
-        try:
-            r = await asyncio.wait_for(gclient.aio.models.generate_content(model=model, contents=question, config=config), 90)
-            if r.text:
-                return r.text
-        except Exception as e:
-            logging.warning("expert %s: %s", model, e.__class__.__name__)
-    if owner:   # власнику краще звичайна модель у режимі експерта, ніж нічого; з покупців за це 10 кредитів не беремо
-        return await ask_gemini([{"role": "user", "content": question}], system + EXPERT_SYS)
-    raise ApiError(503, "найсильніша модель недоступна")
+    """Покупцям — найсильніша модель на платному ключі; власнику — безкоштовна, щоб не витрачати його гроші."""
+    question = question[:4000]
+    if not owner:
+        if not paid_client:
+            raise CantDo("експерт")
+        config = types.GenerateContentConfig(system_instruction=(system + EXPERT_SYS)[:6000], max_output_tokens=EXPERT_TOKENS)
+        last: Exception = ApiError(503, "порожня відповідь")
+        for model in EXPERT_MODELS:
+            try:
+                r = await asyncio.wait_for(paid_client.aio.models.generate_content(model=model, contents=question, config=config), 120)
+                if r.text:
+                    return r.text
+            except Exception as e:
+                last = e
+                logging.warning("expert %s: %s", model, e.__class__.__name__)
+        raise last
+    return await ask_gemini([{"role": "user", "content": question}], system + EXPERT_SYS)
 
 
 async def make_video(prompt: str, tall: bool = True) -> bytes:
-    if OPEN or not GEMINI_API_KEY:
+    if not GEMINI_PAID_KEY:
         raise CantDo("відео")
     last = None
     for model in VIDEO_MODELS:
         try:
             async with http.post(
                 "https://generativelanguage.googleapis.com/v1beta/interactions",
-                headers={"x-goog-api-key": GEMINI_API_KEY},
+                headers={"x-goog-api-key": GEMINI_PAID_KEY},
                 json={"model": model, "input": prompt,
                       "response_format": {"type": "video", "resolution": "720p", "aspect_ratio": "9:16" if tall else "16:9"}},
                 timeout=aiohttp.ClientTimeout(total=420),
@@ -742,8 +786,9 @@ async def make_image(prompt: str, owner: bool = False) -> bytes | None:
             except Exception as e:
                 last = e
                 logging.warning("image %s: %s", name, e)
-    if GOOGLE_PAID and not OPEN:
-        r = await gen_content(IMAGE_MODEL, prompt, types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
+    if paid_client and not owner:   # одна спроба: за повтор Google може взяти гроші вдруге
+        r = await asyncio.wait_for(paid_client.aio.models.generate_content(
+            model=IMAGE_MODEL, contents=prompt, config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"])), 120)
         for part in r.candidates[0].content.parts:
             if getattr(part, "inline_data", None) and part.inline_data.data:
                 return part.inline_data.data
@@ -835,10 +880,11 @@ def packs_for(missing: int) -> InlineKeyboardMarkup:
 
 
 async def need_more(msg: Message, kind: str, uid: int = 0, text: str = ""):
-    have = get_credits(uid) if uid else 0
+    heavy = kind in SPEND_USD
+    have = (paid_credits(uid) if heavy else get_credits(uid)) if uid else 0
     if uid and text:
         order_keep(uid, kind, text)
-    await msg.answer(f"Це коштує {COSTS[kind]} кредитів" + (f", у тебе {have}" if uid else "") + ".\n"
+    await msg.answer(f"Це коштує {COSTS[kind]} кредитів" + (f", у тебе {have}" + (" куплених" if heavy else "") if uid else "") + ".\n"
                      + ("Вибери пакет, і після оплати я одразу все зроблю 👇" if uid and text else "Вибери пакет 👇"),
                      reply_markup=packs_for(COSTS[kind] - have))
 
@@ -932,7 +978,7 @@ async def start(msg: Message, command: CommandObject | None = None):
         + ("🎨 /image — намалюю картинку\n" if SELL_IMAGES or uid == OWNER_ID else "") +
         ("🎬 /video — зроблю коротке відео\n" if SELL_VIDEO or uid == OWNER_ID else "") +
         "📚 /referat — реферат файлом Word\n"
-        "🎓 /expert — найсильніша модель для складного\n"
+        + ("🎓 /expert — найсильніша модель для складного\n" if SELL_EXPERT or uid == OWNER_ID else "") +
         "🌐 /tr — переклад · 🔗 /read — перекажу статтю\n"
         "📌 Напиши «запам'ятай, що я…» — і я не забуду\n\n"
         f"Баланс: {balance_text(uid)}. Щодня до {DAILY_FREE} кредитів безкоштовно.\n"
@@ -1065,7 +1111,7 @@ async def paid(msg: Message):
                         (pay.telegram_payment_charge_id, uid, pay.invoice_payload, pay.total_amount,
                          dt.datetime.now().isoformat(timespec="seconds"))).rowcount
         if new:
-            c.execute("UPDATE users SET credits=credits+? WHERE user_id=?", (p["credits"], uid))
+            c.execute("UPDATE users SET credits=credits+?, paid=MIN(COALESCE(paid,0),credits)+? WHERE user_id=?", (p["credits"], p["credits"], uid))
         c.commit()
     if new:
         await msg.answer(f"Оплату отримано ✅ +{p['credits']} кредитів. Баланс: {balance_text(uid)}")
@@ -1087,10 +1133,10 @@ async def paid_media(msg: Message, uid: int, kind: str, limit: int, text: str = 
     if not has_paid(uid):   # безкоштовні щоденні кредити на дороге не витрачаються
         order_keep(uid, kind, text)
         await msg.answer(f"{ONLY_PAID}\nВибери пакет, і після оплати я одразу все зроблю 👇",
-                         reply_markup=packs_for(COSTS[kind] - get_credits(uid))); return False
+                         reply_markup=packs_for(COSTS[kind] - paid_credits(uid))); return False
     if uid != OWNER_ID and not take_slot(kind, limit):
         await msg.answer("На сьогодні всі місця зайняті, спробуй завтра 🙏"); return False
-    if not charge(uid, COSTS[kind]):
+    if not charge(uid, COSTS[kind], True):
         free_slot(kind, uid); await need_more(msg, kind, uid, text); return False
     return True
 
@@ -1106,7 +1152,7 @@ async def do_image(msg: Message, uid: int, prompt: str):
         if not data:
             raise RuntimeError("порожня відповідь")
     except Exception as e:
-        logging.exception("image"); await alert_owner("image", e); refund(uid, COSTS["image"]); free_slot("image", uid)
+        logging.exception("image"); await alert_owner("image", e); refund(uid, COSTS["image"], True); free_slot("image", uid)
         return await msg.answer(oops(e))
     await msg.answer_photo(BufferedInputFile(data, "image.png"), caption="🎨 " + prompt[:900])
 
@@ -1117,7 +1163,7 @@ VIDEO_ASK: dict[int, str] = {}
 async def ask_video(msg: Message, uid: int, prompt: str):
     if uid != OWNER_ID and not SELL_VIDEO:
         return await msg.answer(SOON)
-    if uid != OWNER_ID and (not has_paid(uid) or get_credits(uid) < COSTS["video"]):
+    if uid != OWNER_ID and (not has_paid(uid) or paid_credits(uid) < COSTS["video"]):
         return await need_more(msg, "video", uid, prompt)
     VIDEO_ASK[uid] = prompt[:1500]
     price = "безкоштовно" if uid == OWNER_ID else f"за {COSTS['video']} кредитів"
@@ -1125,6 +1171,7 @@ async def ask_video(msg: Message, uid: int, prompt: str):
                      reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                          InlineKeyboardButton(text="📱 Вертикальне", callback_data="video:tall"),
                          InlineKeyboardButton(text="🖥 Горизонтальне", callback_data="video:wide")],
+                         *([[InlineKeyboardButton(text="🎥 Живе (~$0,70 з твого Google)", callback_data="video:live")]] if uid == OWNER_ID and GOOGLE_PAID else []),
                          [InlineKeyboardButton(text="Ні", callback_data="video:no")]]))
 
 
@@ -1142,11 +1189,11 @@ async def video_cb(cb):
     await cb.message.answer("🎬 Знімаю… Це може зайняти кілька хвилин.")
     try:
         async with ChatActionSender.upload_video(chat_id=cb.message.chat.id, bot=bot):
-            tall = cb.data == "video:tall"
+            tall = cb.data != "video:wide"
             # Власнику — безкоштовний ролик із кадрів; справжнє відео Google лише коли оплату ввімкнено.
-            data = await (make_video(prompt, tall) if GOOGLE_PAID else make_clip(prompt, tall))
+            data = await (make_clip(prompt, tall) if uid == OWNER_ID and cb.data != "video:live" else make_video(prompt, tall))
     except Exception as e:
-        logging.exception("video"); await alert_owner("video", e); refund(uid, COSTS["video"]); free_slot("video", uid)
+        logging.exception("video"); await alert_owner("video", e); refund(uid, COSTS["video"], True); free_slot("video", uid)
         return await cb.message.answer(oops(e))
     await cb.message.answer_video(BufferedInputFile(data, "video.mp4"), caption="🎬 Створено ШІ")
 
@@ -1176,13 +1223,15 @@ async def expert_cmd(msg: Message):
 
 
 async def do_expert(msg: Message, uid: int, q: str):
-    if not charge(uid, COSTS["expert"]):
+    if uid != OWNER_ID and not SELL_EXPERT:
+        return await msg.answer(SOON)
+    if not charge(uid, COSTS["expert"], True):
         return await need_more(msg, "expert", uid, q)
     try:
         async with ChatActionSender.typing(chat_id=msg.chat.id, bot=bot):
             out = await ask_expert(q, persona_for(uid), uid == OWNER_ID)
     except Exception as e:
-        logging.exception("expert"); await alert_owner("expert", e); refund(uid, COSTS["expert"]); return await msg.answer(oops(e))
+        logging.exception("expert"); await alert_owner("expert", e); refund(uid, COSTS["expert"], True); return await msg.answer(oops(e))
     talk_add(uid, q, out)
     await reply_long(msg, "🎓 " + out, more_kb())
 
@@ -1487,7 +1536,7 @@ async def h_image(request):
         return jres(error="Картинки доступні після першої покупки кредитів")
     if uid != OWNER_ID and not take_slot("image", IMAGES_PER_DAY):
         return jres(error="На сьогодні всі місця зайняті, спробуй завтра")
-    if not charge(uid, COSTS["image"]):
+    if not charge(uid, COSTS["image"], True):
         free_slot("image", uid); return jres(error="no_credits")
     try:
         data = await make_image(prompt, uid == OWNER_ID)
@@ -1495,7 +1544,7 @@ async def h_image(request):
             raise RuntimeError("модель не повернула картинку")
         return jres(image=base64.b64encode(data).decode(), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["image"]); free_slot("image", uid); return jres(error=oops(e))
+        refund(uid, COSTS["image"], True); free_slot("image", uid); return jres(error=oops(e))
 
 
 async def h_media(request):
@@ -1620,7 +1669,7 @@ async def setup_profile():
             *([BotCommand(command="image", description="Намалювати картинку")] if SELL_IMAGES else []),
             *([BotCommand(command="video", description="Зняти відео")] if SELL_VIDEO else []),
             BotCommand(command="referat", description="Реферат у Word"),
-            BotCommand(command="expert", description="Складне питання"),
+            *([BotCommand(command="expert", description="Складне питання")] if SELL_EXPERT else []),
             BotCommand(command="tr", description="Переклад"),
             BotCommand(command="read", description="Переказати статтю"),
             BotCommand(command="memory", description="Що я про тебе пам'ятаю"),
