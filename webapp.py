@@ -129,8 +129,7 @@ img.gen{width:100%;border-radius:14px;margin-top:10px}
   </section>
 
   <section class="tab" id="t-council">
-    <div class="card"><h3>🧠 Рада ШІ</h3>Кілька моделей окремо відповідають, читають одна одну, сперечаються — і дають одну спільну відповідь.
-      <div class="who" id="members" style="margin-top:6px"></div></div>
+    <div class="card"><h3>🧠 Рада ШІ</h3>Кілька порадників дивляться на питання з різних боків, і ти отримуєш один спільний висновок.<div class="who" id="members" style="margin-top:6px"></div></div>
     <div id="cres"></div>
   </section>
 
@@ -362,6 +361,7 @@ async function load(){
   buildChips("#styles", STYLE_LIST, style, v=>style=v);
   try{
     me=await api("me"); setBal(me.credits);
+    if(me.pictures===false) document.querySelectorAll('[data-t="image"]').forEach(b=>b.style.display="none");
     $("#members").innerHTML=me.council.map(n=>"<span>🤖 "+esc(n)+"</span>").join("");
     const c=me.costs;
     $("#costs").innerHTML=(me.owner?"<p>👑 Ви власник — безліміт.</p>":"")+
