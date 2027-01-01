@@ -188,6 +188,7 @@ def db_init():
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS memory (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, fact TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS talk (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, kind TEXT, cost INTEGER, bought INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS waiting (user_id INTEGER PRIMARY KEY, kind TEXT, text TEXT, at INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS made (day TEXT, kind TEXT, n INTEGER, PRIMARY KEY(day, kind))")
         c.execute("CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER, pack TEXT, stars INTEGER, created TEXT)")
@@ -397,13 +398,13 @@ CHAT_MODELS = [m.strip() for m in env("CHAT_MODELS", "gemini-3.5-flash-lite,gemi
 HEDGE = float(env("HEDGE", "8"))
 
 
-async def gen_content(model: str, contents, config, fallback: str = ""):
+async def gen_content(model: str, contents, config, fallback: str = "", timeout: float = 0):
     """Питаємо першу модель; якщо мовчить HEDGE секунд або впала — одразу наступну, не кидаючи попередню. Береться перша відповідь."""
     chain = [m for m in dict.fromkeys([*CHAT_MODELS, model, fallback]) if m]
     chain = [m for m in chain if RESTING.get(m, 0) < time.time()] or chain
 
     async def one(mdl):
-        r = await asyncio.wait_for(gclient.aio.models.generate_content(model=mdl, contents=contents, config=config), CALL_TIMEOUT)
+        r = await asyncio.wait_for(gclient.aio.models.generate_content(model=mdl, contents=contents, config=config), timeout or CALL_TIMEOUT)
         if not (r.text or "").strip():
             raise ApiError(503, "порожня відповідь")
         return r
@@ -499,13 +500,13 @@ def pdf_text(data: bytes) -> str:
     return "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages[:40]).strip()
 
 
-async def ask_gemini(messages: list[dict], system: str) -> str:
+async def ask_gemini(messages: list[dict], system: str, timeout: float = 0) -> str:
     if OPEN:
         return await ask_open(messages, system)
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
                  "parts": [{"text": m["content"]}]} for m in messages]
     try:
-        r = await gen_content(TEXT_MODEL, contents, types.GenerateContentConfig(system_instruction=system), fallback=FALLBACK_MODEL)
+        r = await gen_content(TEXT_MODEL, contents, types.GenerateContentConfig(system_instruction=system), fallback=FALLBACK_MODEL, timeout=timeout)
         return r.text or ""
     except Exception as e:
         if not OPEN_API_KEY:
@@ -568,12 +569,30 @@ async def make_video(prompt: str, tall: bool = True) -> bytes:
     raise last or CantDo("відео")
 
 
+PATIENT_WAITS = (5, 15, 30, 60, 60, 90, 90)
+
+
+async def ask_patient(messages: list[dict], system: str) -> str:
+    """Для довгої оплаченої роботи: якщо ШІ зайнятий, не здаємось, а чекаємо й пробуємо знову."""
+    for wait in (*PATIENT_WAITS, None):
+        try:
+            out = (await ask_gemini(messages, system, timeout=80)).strip()
+            if out:
+                return out
+            raise ApiError(503, "порожня відповідь")
+        except Exception as e:
+            if wait is None or not (isinstance(e, asyncio.TimeoutError) or _is_transient(e)):
+                raise
+            logging.warning("терплячий запит: %s, ще раз за %s с", e.__class__.__name__, wait)
+            await asyncio.sleep(wait)
+
+
 REFERAT_SYS = ("Ти пишеш навчальний реферат українською: ясно, структуровано, науково-популярним стилем. "
                "Не вигадуй джерел, цитат, дат і цифр; якщо не певен — пиши без них. Без розмітки, лише абзаци.")
 
 
 async def make_referat(topic: str) -> tuple[str, bytes]:
-    plan = await ask_gemini([{"role": "user", "content": f"Тема реферату: {topic}\nСклади план: рівно 5 розділів основної частини. "
+    plan = await ask_patient([{"role": "user", "content": f"Тема реферату: {topic}\nСклади план: рівно 5 розділів основної частини. "
                               "Поверни лише назви, кожну з нового рядка, без номерів."}], REFERAT_SYS)
     heads = [re.sub(r"^[\s\d.)*•#-]+", "", l).strip(" *") for l in plan.splitlines()]
     heads = [h for h in heads if h][:5]
@@ -584,7 +603,7 @@ async def make_referat(topic: str) -> tuple[str, bytes]:
 
     async def part(h):
         async with gate:
-            return await ask_gemini([{"role": "user", "content": f"Тема реферату: {topic}\nПлан: {'; '.join(allh)}\n"
+            return await ask_patient([{"role": "user", "content": f"Тема реферату: {topic}\nПлан: {'; '.join(allh)}\n"
                                       f"Напиши лише частину «{h}»: {'150–200' if h in ('Вступ', 'Висновки') else '350–450'} слів. "
                                       "Не повторюй назву й не переказуй інші частини."}], REFERAT_SYS)
     texts = await asyncio.gather(*[part(h) for h in allh])
@@ -721,6 +740,8 @@ async def council(question: str) -> dict:
     members = council_members()
     first = await asyncio.gather(*[safe(fn, [{"role": "user", "content": question}], COUNCIL_SYS)
                                    for _, fn in members])
+    if all(t.startswith("⚠️ не відповів") for t in first):
+        raise ApiError(503, "рада мовчить")   # кредити повернуться
     revised = list(first)
     if len(members) > 1 and members[0][0] != "Практик":
         async def rethink(i, fn):
@@ -902,6 +923,30 @@ def buy_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"{p['title']} — ⭐{p['stars']}", callback_data="buy:" + k)]
         for k, p in PACKS.items()])
+
+
+def job_start(uid: int, kind: str, bought: bool) -> int:
+    with db() as c:
+        n = c.execute("INSERT INTO jobs(user_id, kind, cost, bought) VALUES (?,?,?,?)", (uid, kind, COSTS[kind], int(bought))).lastrowid
+        c.commit()
+    return n
+
+
+def job_end(n: int):
+    with db() as c:
+        c.execute("DELETE FROM jobs WHERE id=?", (n,)); c.commit()
+
+
+async def jobs_recover():
+    """Бот перезапустився посеред оплаченої роботи — повертаємо кредити й кажемо про це."""
+    with db() as c:
+        rows = c.execute("SELECT id, user_id, cost, bought FROM jobs").fetchall()
+    for n, uid, cost, bought in rows:
+        job_end(n); refund(uid, cost, bool(bought))
+        try:
+            await bot.send_message(uid, "🔄 Я щойно оновився й не встиг закінчити твоє замовлення. Кредити повернув, попроси ще раз 🙏")
+        except Exception:
+            logging.warning("не вдалося сповістити %s", uid)
 
 
 def order_keep(uid: int, kind: str, text: str):
@@ -1231,6 +1276,7 @@ async def video_cb(cb):
         return await cb.message.answer("Добре, не знімаю.")
     if not await paid_media(cb.message, uid, "video", VIDEOS_PER_DAY, prompt):
         return
+    job = job_start(uid, "video", True)
     await cb.message.answer("🎬 Знімаю… Це може зайняти кілька хвилин.")
     try:
         async with ChatActionSender.upload_video(chat_id=cb.message.chat.id, bot=bot):
@@ -1240,6 +1286,8 @@ async def video_cb(cb):
     except Exception as e:
         logging.exception("video"); await alert_owner("video", e); refund(uid, COSTS["video"], True); free_slot("video", uid)
         return await cb.message.answer(oops(e))
+    finally:
+        job_end(job)
     await cb.message.answer_video(BufferedInputFile(data, "video.mp4"), caption="🎬 Створено ШІ")
 
 
@@ -1285,12 +1333,15 @@ async def do_referat(msg: Message, uid: int, topic: str):
     topic = " ".join(topic.split()).strip(" «»\"'.")[:200]
     if not charge(uid, COSTS["referat"]):
         return await need_more(msg, "referat", uid, topic)
-    await msg.answer("📚 Пишу реферат, це кілька хвилин…")
+    await msg.answer("📚 Пишу реферат, це кілька хвилин. Надішлю сюди, щойно буде готовий.")
+    job = job_start(uid, "referat", False)
     try:
         async with ChatActionSender.upload_document(chat_id=msg.chat.id, bot=bot):
             _, data = await make_referat(topic)
     except Exception as e:
         logging.exception("referat"); await alert_owner("referat", e); refund(uid, COSTS["referat"]); return await msg.answer(oops(e))
+    finally:
+        job_end(job)
     name = re.sub(r"[^\w -]+", "", topic)[:60].strip() or "тема"
     await msg.answer_document(BufferedInputFile(data, f"Реферат {name}.docx"),
                               caption="📚 Готово. Перевір факти й додай свої джерела: ШІ може помилятись.")
@@ -1739,6 +1790,7 @@ async def main():
     await setup_profile()
     logging.info("Bot started: %s | DB %s | council: %s", BOT_NAME, DB_PATH,
                  [n for n, _ in council_members()])
+    await jobs_recover()
     await dp.start_polling(bot)
 
 
