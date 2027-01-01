@@ -592,8 +592,14 @@ REFERAT_SYS = ("Ти пишеш навчальний реферат україн
 
 
 async def make_referat(topic: str) -> tuple[str, bytes]:
-    plan = await ask_patient([{"role": "user", "content": f"Тема реферату: {topic}\nСклади план: рівно 5 розділів основної частини. "
-                              "Поверни лише назви, кожну з нового рядка, без номерів."}], REFERAT_SYS)
+    plan = await ask_patient([{"role": "user", "content": f"Тема реферату: {topic}\nПерший рядок: «ТЕМА: » і ця сама тема як грамотна назва реферату в називному відмінку з великої літери, без зміни змісту. "
+                              "Далі склади план: рівно 5 розділів основної частини, лише назви, кожну з нового рядка, без номерів."}], REFERAT_SYS)
+    named = re.search(r"^\W*ТЕМА\s*:\W*(.+?)[\s»\"*.]*$", plan, re.M | re.I)
+    if named:
+        plan = plan.replace(named[0], "", 1)
+        if 3 <= len(named[1]) <= 200:
+            topic = named[1]
+    topic = topic[:1].upper() + topic[1:]
     heads = [re.sub(r"^[\s\d.)*•#-]+", "", l).strip(" *") for l in plan.splitlines()]
     heads = [h for h in heads if h][:5]
     if len(heads) < 3:
@@ -1337,7 +1343,7 @@ async def do_referat(msg: Message, uid: int, topic: str):
     job = job_start(uid, "referat", False)
     try:
         async with ChatActionSender.upload_document(chat_id=msg.chat.id, bot=bot):
-            _, data = await make_referat(topic)
+            topic, data = await make_referat(topic)
     except Exception as e:
         logging.exception("referat"); await alert_owner("referat", e); refund(uid, COSTS["referat"]); return await msg.answer(oops(e))
     finally:
