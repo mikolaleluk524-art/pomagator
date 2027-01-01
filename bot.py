@@ -44,7 +44,6 @@ CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-haiku-5-5")
 # Запасна текстова модель на випадок, якщо основна перевантажена (503).
 # Порожнє значення = лише повтори тією ж моделлю. Задається через змінну FALLBACK_MODEL.
 FALLBACK_MODEL = env("FALLBACK_MODEL", "")
-RETRY_N = int(env("RETRY_N", "4") or 4)
 
 PORT = int(env("PORT", "8080"))
 PUBLIC_URL = env("PUBLIC_URL", "")
@@ -223,25 +222,38 @@ def _is_transient(e: Exception) -> bool:
     return any(t in s for t in _TRANSIENT)
 
 
+# Запасні легкі моделі: відповідають швидко й рідше бувають перевантажені.
+BACKUP_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+CALL_TIMEOUT = float(env("CALL_TIMEOUT", "25"))
+BUSY_TEXT = "😔 ШІ зараз перевантажений. Спробуй ще раз за хвилину, кредити не списано."
+
+
 async def gen_content(model: str, contents, config, fallback: str = ""):
-    """Виклик Gemini із авто-повтором на тимчасових збоях (503 high demand)
-    і, якщо задано, перемиканням на запасну модель."""
-    chain = [model] + ([fallback] if (fallback and fallback != model) else [])
-    attempts = [(m, a) for m in chain for a in range(RETRY_N)]
+    """Виклик Gemini: не чекаємо зайняту модель довше CALL_TIMEOUT секунд і переходимо до наступної."""
+    # Картинки малює лише своя модель, тож для неї одна повторна спроба й більше часу.
+    picture = model == IMAGE_MODEL
+    chain = [model, model] if picture else [m for m in dict.fromkeys([model, fallback, *BACKUP_MODELS]) if m]
     last = None
-    for i, (mdl, a) in enumerate(attempts):
+    for mdl in chain:
         try:
-            return await gclient.aio.models.generate_content(
-                model=mdl, contents=contents, config=config)
+            return await asyncio.wait_for(gclient.aio.models.generate_content(
+                model=mdl, contents=contents, config=config), CALL_TIMEOUT * (3 if picture else 1))
         except Exception as e:
             last = e
-            if not _is_transient(e):
+            # Модель зайнята, зависла чи її вже прибрали (404) — пробуємо наступну. Інше (ключ, запит) — одразу помилка.
+            gone = getattr(e, "code", None) == 404
+            if not (isinstance(e, asyncio.TimeoutError) or gone or _is_transient(e)):
                 raise
-            logging.warning("gemini transient (%s), спроба %d/%d",
-                            e.__class__.__name__, i + 1, len(attempts))
-            if i < len(attempts) - 1:
-                await asyncio.sleep(min(8.0, 2.0 ** a) + random.random())
+            logging.warning("gemini %s: %s, далі", mdl, e.__class__.__name__)
     raise last
+
+
+def oops(e: Exception) -> str:
+    """Людям — зрозумілий текст замість технічної помилки."""
+    if isinstance(e, asyncio.TimeoutError) or _is_transient(e):
+        return BUSY_TEXT
+    return "😔 Не вийшло відповісти. Спробуй ще раз, кредити не списано."
+
 
 async def ask_gemini(messages: list[dict], system: str) -> str:
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
@@ -512,7 +524,7 @@ async def tr_cmd(msg: Message):
                                f"Поверни тільки переклад:\n\n{text}")
         await reply_long(msg, out)
     except Exception as e:
-        refund(uid, COSTS["translate"]); await msg.answer(f"Помилка: {e}")
+        refund(uid, COSTS["translate"]); await msg.answer(oops(e))
 
 
 @dp.message(Command("read"))
@@ -560,7 +572,7 @@ async def on_photo(msg: Message):
         out = await gemini_media(data, "image/jpeg", q)
         await reply_long(msg, out or "…")
     except Exception as e:
-        logging.exception("photo"); refund(uid, COSTS["vision"]); await msg.answer(f"Помилка: {e}")
+        logging.exception("photo"); refund(uid, COSTS["vision"]); await msg.answer(oops(e))
 
 
 @dp.message(F.document)
@@ -585,7 +597,7 @@ async def on_document(msg: Message):
             out = await gemini_media(data, mime, q)
         await reply_long(msg, out or "…")
     except Exception as e:
-        logging.exception("doc"); refund(uid, COSTS["vision"]); await msg.answer(f"Помилка: {e}")
+        logging.exception("doc"); refund(uid, COSTS["vision"]); await msg.answer(oops(e))
 
 
 @dp.message(F.voice | F.audio)
@@ -619,7 +631,7 @@ async def chat(msg: Message):
         answer = await ask_gemini(hist, PERSONA) or "…"
     except Exception as e:
         logging.exception("chat"); hist.pop(); refund(uid, COSTS["chat"])
-        return await msg.answer(f"Помилка: {e}")
+        return await msg.answer(oops(e))
     hist.append({"role": "assistant", "content": answer})
     await reply_long(msg, answer)
 
@@ -673,7 +685,7 @@ async def h_chat(request):
     try:
         return jres(answer=await ask_gemini(msgs, system), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["chat"]); return jres(error=str(e)[:300])
+        refund(uid, COSTS["chat"]); return jres(error=oops(e))
 
 
 async def h_text(request):
@@ -687,7 +699,7 @@ async def h_text(request):
     try:
         return jres(answer=await gemini_one(f"{instr}\n\n{inp}"), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["text"]); return jres(error=str(e)[:300])
+        refund(uid, COSTS["text"]); return jres(error=oops(e))
 
 
 async def h_translate(request):
@@ -702,7 +714,7 @@ async def h_translate(request):
         out = await gemini_one(f"Переклади цей текст на {lang}. Поверни тільки переклад:\n\n{text}")
         return jres(answer=out, credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["translate"]); return jres(error=str(e)[:300])
+        refund(uid, COSTS["translate"]); return jres(error=oops(e))
 
 
 async def h_article(request):
@@ -717,7 +729,7 @@ async def h_article(request):
         out = await gemini_one(f"Стисло перекажи головне з цієї статті, 5–8 пунктів:\n\n{art}")
         return jres(answer=out, credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["article"]); return jres(error=str(e)[:300])
+        refund(uid, COSTS["article"]); return jres(error=oops(e))
 
 
 async def h_council(request):
@@ -745,7 +757,7 @@ async def h_image(request):
             raise RuntimeError("модель не повернула картинку")
         return jres(image=base64.b64encode(data).decode(), credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS["image"]); return jres(error=str(e)[:300])
+        refund(uid, COSTS["image"]); return jres(error=oops(e))
 
 
 async def h_media(request):
@@ -774,7 +786,7 @@ async def h_media(request):
             out = await gemini_media(data, mime, prompt)
         return jres(answer=out, credits=balance_text(uid))
     except Exception as e:
-        refund(uid, COSTS[kind]); return jres(error=str(e)[:300])
+        refund(uid, COSTS[kind]); return jres(error=oops(e))
 
 
 async def h_invoice(request):
