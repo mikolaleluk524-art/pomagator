@@ -361,6 +361,7 @@ async function load(){
   buildChips("#styles", STYLE_LIST, style, v=>style=v);
   try{
     me=await api("me"); setBal(me.credits);
+    if(me.pictures===false) document.querySelectorAll('[data-t="image"]').forEach(b=>b.style.display="none");
     $("#members").innerHTML=me.council.map(n=>"<span>🤖 "+esc(n)+"</span>").join("");
     const c=me.costs;
     $("#costs").innerHTML=(me.owner?"<p>👑 Ви власник — безліміт.</p>":"")+

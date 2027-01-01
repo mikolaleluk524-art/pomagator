@@ -42,7 +42,13 @@ OWNER_ID = int(env("OWNER_ID", "0") or 0)
 BOT_NAME = env("BOT_NAME", "Помагатор")
 TEXT_MODEL = env("TEXT_MODEL", "gemini-3.8-flash")
 IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.1-flash-image")
-GROQ_MODEL = env("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Власний рушій: відкрита модель на будь-якому сервері з OpenAI-сумісним API. Є ключ — Gemini не використовується зовсім.
+# Щоб переїхати на свій сервер (vLLM, Ollama), досить змінити OPEN_BASE_URL.
+OPEN_API_KEY = env("OPEN_API_KEY", "") or GROQ_API_KEY
+OPEN_BASE_URL = env("OPEN_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+OPEN_MODELS = [m.strip() for m in env("OPEN_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",") if m.strip()]
+SPEECH_MODEL = env("SPEECH_MODEL", "whisper-large-v3-turbo")
+OPEN = bool(OPEN_API_KEY)
 CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-haiku-5-5")
 # Запасна текстова модель на випадок, якщо основна перевантажена (503).
 # Порожнє значення = лише повтори тією ж моделлю. Задається через змінну FALLBACK_MODEL.
@@ -111,7 +117,7 @@ IMAGE_STYLES = {
 }
 
 logging.basicConfig(level=logging.INFO)
-gclient = genai.Client(api_key=GEMINI_API_KEY)
+gclient = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY and not OPEN else None
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 http: aiohttp.ClientSession | None = None
@@ -316,12 +322,71 @@ async def gen_content(model: str, contents, config, fallback: str = ""):
 
 def oops(e: Exception) -> str:
     """Людям — зрозумілий текст замість технічної помилки."""
+    if isinstance(e, CantDo):
+        return "🙈 Поки не вмію працювати із зображеннями, лише з текстом і голосом. Кредити не списано."
     if isinstance(e, asyncio.TimeoutError) or _is_transient(e):
         return BUSY_TEXT
     return "😔 Не вийшло відповісти. Спробуй ще раз, кредити не списано."
 
 
+class ApiError(RuntimeError):
+    def __init__(self, code: int, text: str):
+        super().__init__(f"{code} {text[:200]}")
+        self.code = code
+
+
+class CantDo(RuntimeError):
+    """Поточний рушій цього не вміє."""
+
+
+async def ask_open(messages: list[dict], system: str) -> str:
+    last = None
+    for model in OPEN_MODELS:
+        try:
+            async with http.post(
+                OPEN_BASE_URL + "/chat/completions",
+                headers={"Authorization": f"Bearer {OPEN_API_KEY}"},
+                json={"model": model, "temperature": 0.7, "max_tokens": 2000,
+                      "messages": [{"role": "system", "content": system}, *messages]},
+                timeout=aiohttp.ClientTimeout(total=CALL_TIMEOUT * 2),
+            ) as r:
+                if r.status != 200:
+                    raise ApiError(r.status, await r.text())
+                text = (await r.json())["choices"][0]["message"].get("content") or ""
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+            if text:
+                return text
+            last = ApiError(503, "порожня відповідь")
+        except (ApiError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            last = e
+            if getattr(e, "code", None) in (400, 401, 403, 413):
+                raise
+            logging.warning("open %s: %s, далі", model, e)
+    raise last or CantDo("нема моделі")
+
+
+async def hear_open(data: bytes, mime: str) -> str:
+    form = aiohttp.FormData()
+    form.add_field("model", SPEECH_MODEL)
+    form.add_field("file", data, filename="audio." + {"audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav", "audio/webm": "webm"}.get(mime.split(";")[0], "ogg"),
+                   content_type=mime.split(";")[0])
+    async with http.post(OPEN_BASE_URL + "/audio/transcriptions", data=form,
+                         headers={"Authorization": f"Bearer {OPEN_API_KEY}"},
+                         timeout=aiohttp.ClientTimeout(total=90)) as r:
+        if r.status != 200:
+            raise ApiError(r.status, await r.text())
+        return (await r.json()).get("text", "").strip()
+
+
+def pdf_text(data: bytes) -> str:
+    from pypdf import PdfReader
+    import io
+    return "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages[:40]).strip()
+
+
 async def ask_gemini(messages: list[dict], system: str) -> str:
+    if OPEN:
+        return await ask_open(messages, system)
     contents = [{"role": "model" if m["role"] == "assistant" else "user",
                  "parts": [{"text": m["content"]}]} for m in messages]
     r = await gen_content(
@@ -336,6 +401,18 @@ async def gemini_one(prompt: str, system: str = PERSONA + HONEST) -> str:
 
 
 async def gemini_media(data: bytes, mime: str, prompt: str, system: str = PERSONA + HONEST) -> str:
+    if OPEN:
+        if mime.startswith("audio/"):
+            said = await hear_open(data, mime)
+            if not said:
+                return "Не розчув жодного слова."
+            return f"«{said}»\n\n" + await ask_gemini([{"role": "user", "content": said[:8000]}], system)
+        if mime == "application/pdf":
+            text = await asyncio.to_thread(pdf_text, data)
+            if not text:
+                raise CantDo("скан")
+            return await ask_gemini([{"role": "user", "content": f"{prompt}\n\n{text[:12000]}"}], system)
+        raise CantDo("зображення")
     part = types.Part.from_bytes(data=data, mime_type=mime)
     r = await gen_content(
         TEXT_MODEL, [part, prompt],
@@ -348,7 +425,7 @@ async def ask_groq(messages: list[dict], system: str) -> str:
     async with http.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-        json={"model": GROQ_MODEL, "temperature": 0.7,
+        json={"model": OPEN_MODELS[0], "temperature": 0.7,
               "messages": [{"role": "system", "content": system}, *messages]},
         timeout=aiohttp.ClientTimeout(total=90),
     ) as r:
@@ -372,10 +449,10 @@ async def ask_claude(messages: list[dict], system: str) -> str:
 
 
 def council_members():
-    m = [("Gemini", ask_gemini)]
-    if GROQ_API_KEY:
+    m = [("Помагатор" if OPEN else "Gemini", ask_gemini)]
+    if GROQ_API_KEY and not OPEN:
         m.append(("Llama", ask_groq))
-    if ANTHROPIC_API_KEY:
+    if ANTHROPIC_API_KEY and not OPEN:
         m.append(("Claude", ask_claude))
     if len(m) == 1:  # є лише одна модель — тоді троє порадників із різними поглядами
         def view(rule):
@@ -427,6 +504,8 @@ async def council(question: str) -> dict:
 
 
 async def make_image(prompt: str) -> bytes | None:
+    if OPEN:
+        raise CantDo("малювання")
     r = await gen_content(
         IMAGE_MODEL, prompt,
         types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
@@ -538,9 +617,9 @@ async def start(msg: Message, command: CommandObject | None = None):
     await msg.answer(
         f"Привіт{hello}! Я <b>{BOT_NAME}</b> 🛠 Твій ШІ-помічник.\n\n"
         "💬 Просто напиши питання\n"
-        "📷 Надішли фото, документ чи голосове — розберуся\n"
+        + ("🎙 Надішли голосове, PDF чи текстовий файл — розберуся\n" if OPEN else "📷 Надішли фото, документ чи голосове — розберуся\n") +
         "🧠 /council — рада: кілька поглядів і один висновок\n"
-        "🎨 /image — намалюю картинку\n"
+        + ("" if OPEN else "🎨 /image — намалюю картинку\n") +
         "🌐 /tr — переклад · 🔗 /read — перекажу статтю\n"
         "📌 Напиши «запам'ятай, що я…» — і я не забуду\n\n"
         f"Баланс: {balance_text(uid)}. Щодня до {DAILY_FREE} кредитів безкоштовно.\n"
@@ -641,6 +720,7 @@ async def stats(msg: Message):
         buys, stars = c.execute("SELECT COUNT(*), COALESCE(SUM(stars),0) FROM payments").fetchone()
     await msg.answer(f"👥 Користувачів: {users}\n💬 Запитів: {msgs}\n⭐ Покупок: {buys}, зірок: {stars}\n"
                      f"💾 База: {'постійний диск ✅' if str(DB_PATH).startswith('/data') else '⚠️ тимчасова, зникне після оновлення'}\n"
+                     f"⚙️ Рушій: {'відкрита модель ' + OPEN_MODELS[0] if OPEN else 'Gemini'}\n"
                      f"🧠 У раді: {', '.join(n for n, _ in council_members())}")
 
 
@@ -876,7 +956,7 @@ async def h_index(request):
 async def h_me(request):
     body, uid, name = await auth(request)
     get_credits(uid, name)
-    return jres(name=name, owner=uid == OWNER_ID, credits=balance_text(uid),
+    return jres(name=name, pictures=not OPEN, owner=uid == OWNER_ID, credits=balance_text(uid),
                 costs=COSTS, daily=DAILY_FREE, bot=BOT_USERNAME, uid=uid, ref_bonus=REF_BONUS,
                 packs=[{"id": k, **p} for k, p in PACKS.items()],
                 council=[n for n, _ in council_members()])
@@ -1085,12 +1165,12 @@ async def setup_profile():
         await bot.set_my_short_description(f"{BOT_NAME} — твій особистий ШІ на всі випадки.")
         await bot.set_my_description(
             f"Привіт! Я {BOT_NAME} 🛠\n"
-            "Відповідаю на питання, малюю, перекладаю, читаю фото й документи, "
+            + ("Відповідаю на питання, перекладаю, читаю документи, " if OPEN else "Відповідаю на питання, малюю, перекладаю, читаю фото й документи, ") +
             "слухаю голосові, пам'ятаю, що ти просив, а «Рада» дивиться на питання з різних боків.\nНатисни «Почати»!")
         await bot.set_my_commands([
             BotCommand(command="start", description="Почати"),
             BotCommand(command="council", description="Рада ШІ"),
-            BotCommand(command="image", description="Намалювати картинку"),
+            *([] if OPEN else [BotCommand(command="image", description="Намалювати картинку")]),
             BotCommand(command="tr", description="Переклад"),
             BotCommand(command="read", description="Переказати статтю"),
             BotCommand(command="memory", description="Що я про тебе пам'ятаю"),
