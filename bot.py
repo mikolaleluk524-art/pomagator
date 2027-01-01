@@ -164,6 +164,7 @@ def db_init():
         c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, created TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS memory (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, fact TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS talk (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS waiting (user_id INTEGER PRIMARY KEY, kind TEXT, text TEXT, at INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS made (day TEXT, kind TEXT, n INTEGER, PRIMARY KEY(day, kind))")
         c.execute("CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER, pack TEXT, stars INTEGER, created TEXT)")
         try:
@@ -813,9 +814,48 @@ def buy_keyboard() -> InlineKeyboardMarkup:
         for k, p in PACKS.items()])
 
 
-async def need_more(msg: Message, kind: str):
-    await msg.answer(f"Не вистачає кредитів (потрібно {COSTS[kind]}). Поповніть за ⭐:",
-                     reply_markup=buy_keyboard())
+def order_keep(uid: int, kind: str, text: str):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO waiting VALUES (?,?,?,?)", (uid, kind, text[:3000], int(time.time()))); c.commit()
+
+
+def order_take(uid: int) -> tuple[str, str] | None:
+    """Замовлення, яке чекало оплати (до доби). Забираємо одразу, щоб не виконати двічі."""
+    with db() as c:
+        row = c.execute("SELECT kind, text, at FROM waiting WHERE user_id=?", (uid,)).fetchone()
+        c.execute("DELETE FROM waiting WHERE user_id=?", (uid,)); c.commit()
+    return (row[0], row[1]) if row and row[2] > time.time() - 86400 else None
+
+
+def packs_for(missing: int) -> InlineKeyboardMarkup:
+    """Лише пакети, яких вистачить на замовлення."""
+    fit = [(k, p) for k, p in PACKS.items() if p["credits"] >= missing] or list(PACKS.items())[-1:]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{p['title']} — ⭐{p['stars']}", callback_data="buy:" + k)] for k, p in fit])
+
+
+async def need_more(msg: Message, kind: str, uid: int = 0, text: str = ""):
+    have = get_credits(uid) if uid else 0
+    if uid and text:
+        order_keep(uid, kind, text)
+    await msg.answer(f"Це коштує {COSTS[kind]} кредитів" + (f", у тебе {have}" if uid else "") + ".\n"
+                     + ("Вибери пакет, і після оплати я одразу все зроблю 👇" if uid and text else "Вибери пакет 👇"),
+                     reply_markup=packs_for(COSTS[kind] - have))
+
+
+ALERTED: dict[str, float] = {}
+
+
+async def alert_owner(kind: str, e: Exception):
+    """Власнику — коротко і не частіше разу на 6 годин, якщо платна функція впала через ліміт чи ключ."""
+    code = getattr(e, "code", None)
+    if not OWNER_ID or code not in (401, 402, 403, 429) or ALERTED.get(kind, 0) > time.time() - 6 * 3600:
+        return
+    ALERTED[kind] = time.time()
+    try:
+        await bot.send_message(OWNER_ID, f"⚠️ Не працює: {kind}. Схоже, закінчився ліміт або гроші в сервісі (код {code}). Кредити людям повернуто.")
+    except Exception:
+        logging.exception("alert")
 
 
 def to_html(text: str) -> str:
@@ -1029,27 +1069,34 @@ async def paid(msg: Message):
         c.commit()
     if new:
         await msg.answer(f"Оплату отримано ✅ +{p['credits']} кредитів. Баланс: {balance_text(uid)}")
+        order = order_take(uid)
+        todo = {"image": do_image, "video": ask_video, "expert": do_expert, "referat": do_referat, "chat": talk_answer}
+        if order and order[0] in todo:
+            await msg.answer("Роблю твоє замовлення 👇")
+            await todo[order[0]](msg, uid, order[1])
 
 
 ONLY_PAID = ("🎨 Картинки й відео доступні після першої покупки кредитів.\n"
              "Решта функцій безкоштовна в межах щоденних кредитів.")
 
 
-async def paid_media(msg: Message, uid: int, kind: str, limit: int) -> bool:
+async def paid_media(msg: Message, uid: int, kind: str, limit: int, text: str = "") -> bool:
     """Перевірки перед дорогим запитом. True — кредити списано й місце зайнято."""
     if uid != OWNER_ID and not (SELL_IMAGES if kind == "image" else SELL_VIDEO):
         await msg.answer(SOON); return False
-    if not has_paid(uid):
-        await msg.answer(ONLY_PAID, reply_markup=buy_keyboard()); return False
+    if not has_paid(uid):   # безкоштовні щоденні кредити на дороге не витрачаються
+        order_keep(uid, kind, text)
+        await msg.answer(f"{ONLY_PAID}\nВибери пакет, і після оплати я одразу все зроблю 👇",
+                         reply_markup=packs_for(COSTS[kind] - get_credits(uid))); return False
     if uid != OWNER_ID and not take_slot(kind, limit):
         await msg.answer("На сьогодні всі місця зайняті, спробуй завтра 🙏"); return False
     if not charge(uid, COSTS[kind]):
-        free_slot(kind, uid); await need_more(msg, kind); return False
+        free_slot(kind, uid); await need_more(msg, kind, uid, text); return False
     return True
 
 
 async def do_image(msg: Message, uid: int, prompt: str):
-    if not await paid_media(msg, uid, "image", IMAGES_PER_DAY):
+    if not await paid_media(msg, uid, "image", IMAGES_PER_DAY, prompt):
         return
     if uid == OWNER_ID and not SELL_IMAGES:
         await msg.answer("🎨 Малюю… Це може зайняти хвилину-дві.")
@@ -1059,7 +1106,7 @@ async def do_image(msg: Message, uid: int, prompt: str):
         if not data:
             raise RuntimeError("порожня відповідь")
     except Exception as e:
-        logging.exception("image"); refund(uid, COSTS["image"]); free_slot("image", uid)
+        logging.exception("image"); await alert_owner("image", e); refund(uid, COSTS["image"]); free_slot("image", uid)
         return await msg.answer(oops(e))
     await msg.answer_photo(BufferedInputFile(data, "image.png"), caption="🎨 " + prompt[:900])
 
@@ -1070,8 +1117,8 @@ VIDEO_ASK: dict[int, str] = {}
 async def ask_video(msg: Message, uid: int, prompt: str):
     if uid != OWNER_ID and not SELL_VIDEO:
         return await msg.answer(SOON)
-    if not has_paid(uid):
-        return await msg.answer(ONLY_PAID, reply_markup=buy_keyboard())
+    if uid != OWNER_ID and (not has_paid(uid) or get_credits(uid) < COSTS["video"]):
+        return await need_more(msg, "video", uid, prompt)
     VIDEO_ASK[uid] = prompt[:1500]
     price = "безкоштовно" if uid == OWNER_ID else f"за {COSTS['video']} кредитів"
     await msg.answer(f"🎬 Зняти коротке відео {price}?\n\n{prompt[:600]}",
@@ -1090,7 +1137,7 @@ async def video_cb(cb):
         return
     if cb.data == "video:no":
         return await cb.message.answer("Добре, не знімаю.")
-    if not await paid_media(cb.message, uid, "video", VIDEOS_PER_DAY):
+    if not await paid_media(cb.message, uid, "video", VIDEOS_PER_DAY, prompt):
         return
     await cb.message.answer("🎬 Знімаю… Це може зайняти кілька хвилин.")
     try:
@@ -1099,7 +1146,7 @@ async def video_cb(cb):
             # Власнику — безкоштовний ролик із кадрів; справжнє відео Google лише коли оплату ввімкнено.
             data = await (make_video(prompt, tall) if GOOGLE_PAID else make_clip(prompt, tall))
     except Exception as e:
-        logging.exception("video"); refund(uid, COSTS["video"]); free_slot("video", uid)
+        logging.exception("video"); await alert_owner("video", e); refund(uid, COSTS["video"]); free_slot("video", uid)
         return await cb.message.answer(oops(e))
     await cb.message.answer_video(BufferedInputFile(data, "video.mp4"), caption="🎬 Створено ШІ")
 
@@ -1125,13 +1172,17 @@ async def expert_cmd(msg: Message):
     q, uid = msg.text.partition(" ")[2].strip(), msg.from_user.id
     if not q:
         return await msg.answer("Напиши складне питання: /expert чи вигідно брати авто в лізинг?")
+    await do_expert(msg, uid, q)
+
+
+async def do_expert(msg: Message, uid: int, q: str):
     if not charge(uid, COSTS["expert"]):
-        return await need_more(msg, "expert")
+        return await need_more(msg, "expert", uid, q)
     try:
         async with ChatActionSender.typing(chat_id=msg.chat.id, bot=bot):
             out = await ask_expert(q, persona_for(uid), uid == OWNER_ID)
     except Exception as e:
-        logging.exception("expert"); refund(uid, COSTS["expert"]); return await msg.answer(oops(e))
+        logging.exception("expert"); await alert_owner("expert", e); refund(uid, COSTS["expert"]); return await msg.answer(oops(e))
     talk_add(uid, q, out)
     await reply_long(msg, "🎓 " + out, more_kb())
 
@@ -1139,13 +1190,13 @@ async def expert_cmd(msg: Message):
 async def do_referat(msg: Message, uid: int, topic: str):
     topic = " ".join(topic.split()).strip(" «»\"'.")[:200]
     if not charge(uid, COSTS["referat"]):
-        return await need_more(msg, "referat")
+        return await need_more(msg, "referat", uid, topic)
     await msg.answer("📚 Пишу реферат, це кілька хвилин…")
     try:
         async with ChatActionSender.upload_document(chat_id=msg.chat.id, bot=bot):
             _, data = await make_referat(topic)
     except Exception as e:
-        logging.exception("referat"); refund(uid, COSTS["referat"]); return await msg.answer(oops(e))
+        logging.exception("referat"); await alert_owner("referat", e); refund(uid, COSTS["referat"]); return await msg.answer(oops(e))
     name = re.sub(r"[^\w -]+", "", topic)[:60].strip() or "тема"
     await msg.answer_document(BufferedInputFile(data, f"Реферат {name}.docx"),
                               caption="📚 Готово. Перевір факти й додай свої джерела: ШІ може помилятись.")
@@ -1277,7 +1328,7 @@ ESSAY = re.compile(r"^\s*(?:напиши|зроби|створи|сделай)(?
 
 async def talk_answer(msg: Message, uid: int, question: str):
     if not charge(uid, COSTS["chat"]):
-        return await need_more(msg, "chat")
+        return await need_more(msg, "chat", uid, question)
     try:
         async with ChatActionSender.typing(chat_id=msg.chat.id, bot=bot):
             answer = await ask_gemini(talk(uid) + [{"role": "user", "content": question}], persona_for(uid))
